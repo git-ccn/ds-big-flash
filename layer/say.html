@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<title>和鲸鱼娘说句话</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; height: 100%; background: transparent; overflow: hidden; }
+
+  body {
+    font: 13px/1.4 "Microsoft YaHei UI", "PingFang SC", system-ui, -apple-system, "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+    cursor: default;
+  }
+
+  /* 一条窄输入条，贴在她脚边。窗口本身是 320×46，这里 inset 2px 留一点余量，
+     免得圆角被窗口边界直接切掉。 */
+  #bar {
+    position: absolute;
+    inset: 2px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 6px 0 13px;
+    border-radius: 13px;
+    background: #232a3c;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.07),
+      inset 0 0 0 1px rgba(140, 170, 255, 0.16),
+      0 6px 18px rgba(0, 0, 0, 0.34);
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+    transition: opacity 0.12s ease-out, transform 0.12s ease-out, box-shadow 0.12s;
+  }
+  #bar.in { opacity: 1; transform: none; }
+
+  /* 出错 / 她还在说话：边框闪一下红，比弹窗温柔 */
+  #bar.warn { box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07), inset 0 0 0 1px rgba(255, 120, 120, 0.55), 0 6px 18px rgba(0, 0, 0, 0.34); }
+
+  #in {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 100%;
+    padding: 0;
+    border: 0;
+    outline: 0;
+    background: transparent;
+    color: #eaecf4;
+    font: inherit;
+    font-size: 13.5px;
+    caret-color: #8fa4ff;
+  }
+  #in::placeholder { color: #7b849c; }
+  #in::-webkit-scrollbar { display: none; }
+
+  #btn {
+    flex: 0 0 auto;
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    border: 0;
+    border-radius: 9px;
+    background: rgba(140, 170, 255, 0.16);
+    color: #cfd8ff;
+    font-size: 13px;
+    line-height: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 0.12s, color 0.12s;
+  }
+  #btn:hover { background: rgba(140, 170, 255, 0.3); }
+  #btn.stop { background: rgba(255, 120, 120, 0.2); color: #ffd2d2; }
+  #btn.stop:hover { background: rgba(255, 120, 120, 0.34); }
+</style>
+</head>
+<body>
+
+<div id="bar">
+  <input id="in" type="text" maxlength="600" autocomplete="off" spellcheck="false" placeholder="和鲸鱼娘说句话…">
+  <button id="btn" type="button" title="发送（Enter）">&#10148;</button>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const S = window.dsSay;
+  const bar = document.getElementById('bar');
+  const inp = document.getElementById('in');
+  const btn = document.getElementById('btn');
+
+  let busy = false;
+  /* 审批态：她在等老大点头。这不是「忙」的子集 —— 忙的时候条子是「等她说完」，
+     审批的时候条子是**唯一能回话的地方**：按钮要变回发送，占位符要说清怎么回。 */
+  let asking = false;
+  let warnTimer = 0;
+  let note = '';                     // 主进程的实时播报（「我看看 main.js…」）
+
+  const PLACE_IDLE = '和鲸鱼娘说句话…';
+  const PLACE_BUSY = '她还在说…（Enter 继续问，■ 让她停下）';
+
+  /* busy 时占位符显示「她现在在干什么」，没话说就退回通用句。
+     46px 的条塞不下第二行文案，占位符是唯一不挤布局的位置。 */
+  const PLACE_ASK = '回「给」放行 / 「不给」拒绝 / 「这类都行」—— 回车就算回答';
+
+  function placeholderNow() {
+    if (asking) return PLACE_ASK;          // 审批优先：这时候只有这一件事能做
+    if (!busy) return PLACE_IDLE;
+    return note || PLACE_BUSY;
+  }
+
+  /* 按钮有两种语义，别再靠一个布尔硬撑：
+       busy && !asking → ■「让她停下」
+       其余（含审批态） → ➤「发送」  ← 审批时按一下等于回车，别让老大以为只能打字 */
+  function refresh() {
+    const stopMode = busy && !asking;
+    btn.classList.toggle('stop', stopMode);
+    btn.textContent = stopMode ? '\u25A0' : '\u27A4';   // ■ / ➤
+    btn.title = stopMode ? '让她停下（Esc 收起）' : '发送（Enter）';
+    inp.placeholder = placeholderNow();
+  }
+
+  function setBusy(v) {
+    busy = !!v;
+    if (!busy) note = '';                              // 收工：别把上一轮的播报留到下次
+    refresh();
+  }
+
+  function setAsk(v) {
+    asking = !!v;
+    refresh();
+  }
+
+  /* 提示不弹窗、不占位：边框闪一下红就够，46px 的条没地方放文案 */
+  function warn() {
+    bar.classList.add('warn');
+    if (warnTimer) clearTimeout(warnTimer);
+    warnTimer = setTimeout(() => { warnTimer = 0; bar.classList.remove('warn'); }, 620);
+  }
+
+  async function submit() {
+    const t = inp.value.trim();
+    if (!t) { warn(); return; }
+    btn.disabled = true;
+    let r = null;
+    try { r = await S.submit(t); } catch (e) { r = null; }
+    btn.disabled = false;
+
+    if (r && r.ok) {
+      inp.value = '';                    // 主进程收到就让这条收起来，她的话去头顶气泡
+      return;
+    }
+    warn();
+    if (r && r.reason === 'busy') setBusy(true);
+    else if (r && r.reason === 'nokey') inp.placeholder = '还没填 API Key —— 已经帮你打开设置窗了';
+  }
+
+  inp.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); return; }
+    if (e.key === 'Escape') { e.preventDefault(); S.close(); }
+  });
+
+  /* busy 时按钮是「让她停下」，不是发送 */
+  btn.addEventListener('click', () => {
+    if (busy && !asking) S.abort();        // 「停下」只在真的在干活时出现
+    else submit();
+  });
+
+  inp.addEventListener('input', () => { if (warnTimer) { clearTimeout(warnTimer); warnTimer = 0; bar.classList.remove('warn'); } });
+
+  /* 窗口每次露头都重播一次弹入，并把光标放回输入框 */
+  function focusIn() {
+    bar.classList.remove('in');
+    void bar.offsetWidth;
+    bar.classList.add('in');
+    inp.focus();
+    inp.select();
+  }
+
+  window.addEventListener('focus', focusIn);
+  S.onFocus(focusIn);
+  S.onState((s) => {
+    if (!s) return;
+    /* note 是主进程的实时播报。以前这里只认 busy，note 收到就扔了 ——
+       于是「我去跑一下」这类话写了几处，屏幕上一个字都没出现过。 */
+    if (typeof s.note === 'string') note = s.note.trim();
+    /* ⚠️ ask 要在 busy 之前落定：两个一起到的时候，先知道「在等你点头」，
+       按钮才不会闪一下「停下」再变回发送。 */
+    if (typeof s.ask === 'boolean') setAsk(s.ask);
+    if (typeof s.busy === 'boolean') setBusy(s.busy);
+    else refresh();
+  });
+
+  setBusy(false);
+  focusIn();
+})();
+</script>
+</body>
+</html>

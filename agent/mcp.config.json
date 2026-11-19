@@ -1,0 +1,28 @@
+{
+  "_说明": [
+    "这个文件在，就会在启动时连上下面的 MCP server；删掉或改名 = 回到内置工具的老样子。",
+    "⚠️ 千万别把它改回 agent/mcp.json：main.js 里是 require('./agent/mcp')，Node 先试文件、后试目录，",
+    "   同名 json 会把 agent/mcp/index.js 整个顶掉，启动第一屏报 `agentMcp.boot is not a function`，看着跟配置毫无关系。",
+    "",
+    "MODE=stdio 是关键：不写这个环境变量，my-websearch 会起成 3211 端口的 HTTP daemon，不走 stdio 通道，握手会一直等到超时。",
+    "",
+    "环境前提（已满足）：本机 node 是 v22.18.0（D:\\nodejs\\node.exe），my-websearch 要求 >= 22。",
+    "  这台机器原本是 v16.14.2，会导致 npx 拉起来 51 秒后 code=1 退出、stderr 全是 EBADENGINE。已由老大手动切回 22。",
+    "  若哪天又把这台机器的 node 降回 16，请把下面的 enabled 改成 false，否则每次启动都要白等 50 秒。",
+    "",
+    "command 也可以填绝对路径（比如项目内置的便携版 node），但注意这里要填的是【能跑 npm 的可执行文件】，",
+    "  Windows 上 shell:false 起不了 .cmd/.bat，所以填 npm.cmd 会被自动转成 cmd.exe /d /s /c 调用，不用你操心。"
+  ],
+  "servers": [
+    {
+      "name": "my-websearch",
+      "command": "npx",
+      "args": ["-y", "my-websearch@latest"],
+      "env": {
+        "MODE": "stdio"
+      },
+      "enabled": true,
+      "timeout_ms": 60000
+    }
+  ]
+}

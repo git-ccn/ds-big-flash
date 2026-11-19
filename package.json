@@ -1,0 +1,104 @@
+{
+  "name": "ds-whale-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "DS鲸鱼娘 · 鼠控版（桌面宠物外壳）",
+  "author": "chennuo",
+  "main": "main.js",
+  "scripts": {
+    "start": "node launch.js",
+    "smoke": "node launch.js --smoke",
+    "idle-probe": "node launch.js --idle-probe",
+    "motion-probe": "node launch.js --motion-probe",
+    "pose-probe": "node launch.js --pose-probe",
+    "approve-probe": "node launch.js --approve-probe",
+    "voice-probe": "node probe-voice.js",
+    "voice-clone": "node clone-voice.js",
+    "voice-clone-test": "node clone-voice.js --self-test",
+    "voice-breeze": "node breeze-check.js",
+    "voice-breeze-e2e": "node test/run-electron.js test/e2e-breeze-stream.js",
+    "agent-probe": "node agent/probe.js",
+    "agent-live": "node launch.js --agent-live",
+    "test": "node test/persona.test.js && node test/idle.test.js && node test/mood-splitter.test.js && node test/tag-fallback.test.js && node test/mood-state.test.js && node test/catalog.test.js && node test/agent.test.js && node test/guard-bound.test.js && node test/bubble-gate.test.js && node test/action-line.test.js && node test/act-timing.test.js && node test/approve-reply.test.js && node test/free-mode.test.js && node test/delete-e2e.js && node test/vision.test.js && node test/shot.test.js && node test/voice.test.js && node test/voice-volcano.test.js && node test/voice-breeze.test.js && node test/voice-breeze-stream.test.js && node test/cfg-save.test.js && node clone-voice.js --self-test && node agent/memory.test.js",
+    "dist": "electron-builder --win",
+    "dist:dir": "electron-builder --win dir",
+    "dist:nsis": "electron-builder --win nsis",
+    "dist:portable": "electron-builder --win portable"
+  },
+  "devDependencies": {
+    "electron": "28.3.3",
+    "electron-builder": "^26.18.0"
+  },
+  "dependencies": {
+    "msedge-tts": "^2.1.1"
+  },
+  "build": {
+    "appId": "com.chennuo.ds-whale",
+    "productName": "DS鲸鱼娘",
+    "asar": false,
+    "npmRebuild": false,
+    "electronDist": "node_modules/electron/dist",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "chat-preload.js",
+      "bubble-preload.js",
+      "say-preload.js",
+      "key-preload.js",
+      "deepseek.js",
+      "voice.js",
+      "idle.js",
+      "catalog.js",
+      "cfg-save.js",
+      "mood-state.js",
+      "layer/**/*",
+      "agent/**/*",
+      "package.json",
+      "!layer/**/*.bak*",
+      "!agent/**/*.test.js",
+      "!**/*.map",
+      "!**/node_modules/**/test/**",
+      "!**/node_modules/**/*.md"
+    ],
+    "extraResources": [
+      {
+        "from": "../鼠控版网页",
+        "to": "鼠控版网页"
+      }
+    ],
+    "win": {
+      "icon": "build/icon.png",
+      "requestedExecutionLevel": "asInvoker",
+      "target": [
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        },
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "nsis": {
+      "artifactName": "DS-Whale-Setup-${version}.${ext}",
+      "oneClick": false,
+      "perMachine": false,
+      "allowElevation": true,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "DS鲸鱼娘",
+      "runAfterFinish": true,
+      "deleteAppDataOnUninstall": false,
+      "language": "2052"
+    },
+    "portable": {
+      "artifactName": "DS-Whale-${version}-portable.${ext}"
+    }
+  }
+}

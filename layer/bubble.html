@@ -1,0 +1,397 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<title>鲸鱼娘的气泡</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; }
+
+  body {
+    font: 13px/1.66 "Microsoft YaHei UI", "PingFang SC", system-ui, -apple-system, "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+    cursor: default;
+  }
+
+  /* 气泡贴底生长：窗口高度一变，气泡只往上长，尾巴始终钉在同一处 ——
+     所以「底边到头顶的距离」永远不变，不会说着说着往下漂。 */
+  #bubble {
+    position: absolute;
+    left: 6px;
+    right: 6px;
+    bottom: 14px;
+    padding: 8px 12px 9px;
+    border-radius: 14px;
+    background: #2a3145;
+    color: #eaecf4;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.06),
+      inset 0 0 0 1px rgba(140, 170, 255, 0.14);
+    white-space: pre-wrap;
+    word-break: break-word;
+    opacity: 0;
+    transform: translateY(5px) scale(0.97);
+    transform-origin: 50% 100%;
+    transition: opacity 0.13s ease-out, transform 0.13s ease-out;
+  }
+  #bubble.in { opacity: 1; transform: none; }
+
+  /* 尾巴：朝下，指着她的头顶 */
+  #bubble::after {
+    content: '';
+    position: absolute;
+    left: 50%;
+    bottom: -7px;
+    width: 0;
+    height: 0;
+    margin-left: -7px;
+    border: 7px solid transparent;
+    border-bottom-width: 0;
+    border-top-color: #2a3145;
+  }
+
+  #bubble.err { color: #ffd9d9; }
+
+  /* ---- 审批问句（bubble:ask）----------------------------------------
+   * 「她要动你的电脑，等你点头」。视觉上必须一眼和「她说的话」分开：
+   * 暖色边框 + 暖色字，而且**不是**动作行的斜体灰字（那个意思是「正在做」）。
+   * 别做成按钮：气泡窗是全程鼠标穿透的贴纸，点不到（回话在脚边输入条）。 */
+  #bubble.ask {
+    color: #ffeccb;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.06),
+      inset 0 0 0 1px rgba(255, 186, 92, 0.6),
+      0 6px 18px rgba(0, 0, 0, 0.34);
+  }
+
+  /* 打印机光标 */
+  .caret {
+    display: inline-block;
+    width: 5px; height: 13px;
+    margin-left: 2px;
+    vertical-align: -2px;
+    background: #8fa4ff;
+    border-radius: 1px;
+    animation: blink 1s steps(1) infinite;
+  }
+  @keyframes blink { 50% { opacity: 0; } }
+
+  /* ---- 动作行（bubble:act）------------------------------------------
+   * 干活的时候她不出正文，气泡里显示的是「我现在在干什么」：
+   *   「我看看 main.js」「我跑一下 npm test」
+   * 视觉上要和正经答复分得开 —— 灰一点、斜体、尾巴跳三个点，
+   * 一眼就知道这是「正在做」，不是「她说的话」。 */
+  #bubble.act { color: #a9b4cf; }
+  #bubble.act #txt { font-style: italic; }
+
+  /* 换一条动作行时轻轻淡入一下：不重放动画的话，
+     两句话之间看不出「换了一条」，像是文字突然跳变。 */
+  #txt.fade { animation: fade 0.16s ease-out; }
+  @keyframes fade { from { opacity: 0.3; } to { opacity: 1; } }
+
+  #dots { display: none; margin-left: 4px; vertical-align: -1px; }
+  #bubble.act #dots { display: inline-block; }
+  #dots i {
+    display: inline-block;
+    width: 3px; height: 3px;
+    margin: 0 1px;
+    border-radius: 50%;
+    background: #8fa4ff;
+    animation: hop 1.15s infinite ease-in-out both;
+  }
+  #dots i:nth-child(2) { animation-delay: 0.16s; }
+  #dots i:nth-child(3) { animation-delay: 0.32s; }
+  @keyframes hop {
+    0%, 65%, 100% { opacity: 0.25; transform: translateY(0); }
+    30% { opacity: 1; transform: translateY(-2px); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #dots i { animation: none; opacity: 0.7; }
+    #txt.fade { animation: none; }
+  }
+</style>
+</head>
+<body>
+
+<div id="bubble"><span id="txt"></span><span id="dots"><i></i><i></i><i></i></span><span id="caret" class="caret"></span></div>
+
+<script>
+(() => {
+  'use strict';
+
+  const B = window.dsBubble;
+  const bubble = document.getElementById('bubble');
+  const txt = document.getElementById('txt');
+  const caret = document.getElementById('caret');
+
+  /* 尾巴 7px + 底部留白 7px = 14，窗口高度就是这么来的。
+     内容比窗口高时，气泡从底部往上溢出（被窗口裁顶部），
+     主进程收到新高度会马上 resize，所以最多闪一帧。 */
+  const TAIL = 14;
+
+  let lastH = 0;
+  let raf = 0;
+
+  function measure() {
+    if (raf) return;
+    raf = requestAnimationFrame(() => {
+      raf = 0;
+      const h = Math.ceil(bubble.offsetHeight + TAIL);
+      if (h === lastH) return;
+      lastH = h;
+      B.resize(h);
+    });
+  }
+
+  function popIn() {
+    bubble.classList.remove('in');
+    void bubble.offsetWidth;          // 断开过渡，让弹入动画每次重播
+    bubble.classList.add('in');
+  }
+
+  /* -- 打印机 -----------------------------------------------------------
+   * 网络那头一次给一大片，直接贴上去就是「字是一坨一坨跳出来的」。
+   * 这里把分片先攒进 pending，再按固定节奏一个字一个字挪到屏幕上：
+   *   - 积压越多吐得越快，永远追得上流，但最快也留 15ms 一眼；
+   *   - 标点 / 换行多停一下，读起来才像有人在敲，而不是机器在灌；
+   *   - 「说完了」(bubble:done) 不代表字打完了，所以收尾要向主进程报
+   *     一次 bubble:eos，让它从那时才开始算「停留多久后消失」。 */
+  const GAP_BASE = 38;      // 正常每字 38ms（约 26 字/秒）
+  const GAP_MIN = 15;       // 积压多了最快 15ms（约 66 字/秒），保证追得上
+  const GAP_CATCH = 2.2;    // 每积压一个字就少等 2.2ms
+  const DONE_LIMIT = 12000; // 保险：收尾后 12s 还没打完，一次铺完
+
+  let pending = '';         // 还没打出来的字
+  let typed = '';           // 已经打在屏幕上的字
+  let ended = false;        // 流已经结束了
+  let timer = 0;
+  let guard = 0;
+  let tStart = 0;           // 第一个字冒出来到最后一个字，实际花了多久（自检用）
+  let acting = false;       // 当前显示的是「动作行」而不是她的正文
+
+  function pauseFor(ch) {
+    if (ch === '\n') return 130;
+    if ('。！？!?…'.indexOf(ch) >= 0) return 170;
+    if ('，、；：,;:'.indexOf(ch) >= 0) return 80;
+    return 0;
+  }
+
+  function step() {
+    timer = 0;
+    if (!pending) { if (ended) finish(); return; }
+
+    /* 别把 emoji 拆成两个半个字符 */
+    let n = 1;
+    const c = pending.charCodeAt(0);
+    if (c >= 0xD800 && c <= 0xDBFF) n = 2;
+    const ch = pending.slice(0, n);
+    pending = pending.slice(n);
+
+    typed += ch;
+    txt.textContent = typed;
+    measure();
+    /* 队列一空就记下这轮打了多久 —— 不等 bubble:done，
+       因为「流结束」和「字打完」是两件事，中间可能隔很久 */
+    if (!pending) window.__dsTypeMs = tStart ? Math.round(performance.now() - tStart) : 0;
+
+    const wait = Math.max(GAP_MIN, GAP_BASE - pending.length * GAP_CATCH) + pauseFor(ch);
+    timer = setTimeout(step, wait);
+  }
+
+  function kick() {
+    if (!timer) timer = setTimeout(step, 24);
+  }
+
+  function finish() {
+    if (timer) { clearTimeout(timer); timer = 0; }
+    if (guard) { clearTimeout(guard); guard = 0; }
+    caret.style.display = 'none';
+    window.__dsTypeMs = tStart ? Math.round(performance.now() - tStart) : 0;
+    measure();
+    B.eos(typed.length);            // 主进程从这里开始算「停多久再散」
+  }
+
+  function reset() {
+    if (timer) { clearTimeout(timer); timer = 0; }
+    if (guard) { clearTimeout(guard); guard = 0; }
+    pending = '';
+    typed = '';
+    ended = false;
+    tStart = 0;
+    acting = false;
+    bubble.classList.remove('act');
+    txt.classList.remove('fade');
+    txt.textContent = '';
+    caret.style.display = '';
+    bubble.classList.remove('err');
+    bubble.classList.remove('ask');
+  }
+
+  /* -- 动作行 -----------------------------------------------------------
+   * 干活的时候，主进程在每次工具调用前发一句「我看看 main.js」。
+   * 这些**不进打字机**：一行最多三十个字，逐字打要一秒多，
+   * 中途被下一条顶掉就是一顿乱闪。整句直接上屏，只做一次淡入。 */
+  function actShow(t) {
+    if (timer) { clearTimeout(timer); timer = 0; }
+    if (guard) { clearTimeout(guard); guard = 0; }
+    pending = '';
+    typed = t;
+    ended = false;
+    tStart = 0;
+    acting = true;
+
+    bubble.classList.remove('err');
+    bubble.classList.remove('ask');
+    bubble.classList.add('act');
+    txt.textContent = t;
+    caret.style.display = 'none';
+
+    txt.classList.remove('fade');
+    void txt.offsetWidth;           // 断开动画，让淡入每次重播
+    txt.classList.add('fade');
+
+    popIn();
+    measure();
+  }
+
+  /* 干活结束：留着最后那一句，主进程过一会儿会把气泡收走。
+     这里**不清文字** —— 清了会露出一个只有内边距的空气泡，
+     还不如让「main.js 写好了」多停一秒，让人看清这步到底成没成。 */
+  function actDone() {
+    if (!acting) return;
+    bubble.classList.remove('act');         // 三点停跳，字形回到正文样式
+    txt.classList.remove('fade');
+    measure();
+  }
+
+  /* 动作行让位（正文要来了）：临时那一行必须清掉，不然会顶在正文前面 */
+  function actStop() {
+    if (!acting) return;
+    acting = false;
+    bubble.classList.remove('act');
+    bubble.classList.remove('ask');
+    txt.classList.remove('fade');
+    txt.textContent = '';
+    typed = '';
+    pending = '';
+    caret.style.display = '';
+    measure();
+  }
+
+  B.on((name, p) => {
+    if (name === 'bubble:start') {
+      reset();
+      popIn();
+      measure();
+      return;
+    }
+
+    /* 动作行：text 为空 = 这一轮干完了，把临时那行撤掉 */
+    if (name === 'bubble:act') {
+      const t = p && typeof p.text === 'string' ? p.text.trim() : '';
+      if (!t) { actDone(); return; }
+      actShow(t);
+      return;
+    }
+
+    if (name === 'bubble:delta') {
+      /* 正文来了：动作行让位（正常流程 bubble:start 已经撤过了，
+         这里挡的是「没收到 start 就直接推 delta」的情况） */
+      if (acting) actStop();
+      if (!tStart) tStart = performance.now();
+      pending += (p == null ? '' : String(p));
+      kick();
+      return;
+    }
+
+    if (name === 'bubble:done') {
+      if (acting) actStop();
+      ended = true;
+      /* 主进程给的是剥掉 [mood:xx] 之后的干净文本，用它校正尾巴：
+         正常情况下它就是「已打的 + 还没打的」，只是可能被 trim 过。 */
+      const t = p && typeof p.text === 'string' ? p.text.trim() : '';
+
+      if (t && !t.startsWith(typed)) {
+        /* 已经打出去的和最终文本对不上（极少见）：以最终文本为准，别硬接着打 */
+        typed = t;
+        pending = '';
+        txt.textContent = t;
+        finish();
+        return;
+      }
+
+      pending = t ? t.slice(typed.length) : '';
+      if (!pending) { finish(); return; }
+
+      if (guard) clearTimeout(guard);
+      guard = setTimeout(() => {
+        guard = 0;
+        typed = txt.textContent + pending;
+        pending = '';
+        txt.textContent = typed;
+        finish();
+      }, DONE_LIMIT);
+      kick();
+      return;
+    }
+
+    /* 审批问句（main.js 的 bubbleAsk）：整段直接上屏，**不走打字机** ——
+       命令那种文本一个字一个字蹦出来要好几秒，老大只想赶紧看清「她要跑什么」。
+       故意不发 eos：这一问的停留由主进程的 bubblePin 管，答完解除。 */
+    if (name === 'bubble:ask') {
+      const t = p && typeof p.text === 'string' ? p.text.trim() : '';
+      if (timer) { clearTimeout(timer); timer = 0; }
+      if (guard) { clearTimeout(guard); guard = 0; }
+      pending = '';
+      ended = true;
+      tStart = 0;
+      acting = false;
+      bubble.classList.remove('act');
+      caret.style.display = 'none';
+
+      if (!t) {
+        /* 答完了：把问句擦掉，气泡交给下一句动作行（没有下一句就自己散） */
+        bubble.classList.remove('ask');
+        typed = '';
+        txt.textContent = '';
+        measure();
+        return;
+      }
+
+      typed = t;
+      bubble.classList.remove('err');
+      bubble.classList.add('ask');
+      txt.textContent = t;
+      txt.classList.remove('fade');
+      void txt.offsetWidth;          // 断开动画，让淡入每次重播
+      txt.classList.add('fade');
+      popIn();
+      measure();
+      return;
+    }
+
+    if (name === 'bubble:error') {
+      if (timer) { clearTimeout(timer); timer = 0; }
+      if (guard) { clearTimeout(guard); guard = 0; }
+      /* 动作行里出错：先把临时那行撤掉，再按原来的规矩显示错误提示 */
+      actStop();
+      pending = '';
+      ended = true;
+      caret.style.display = 'none';
+      if (!txt.textContent.trim()) {
+        bubble.classList.add('err');
+        txt.textContent = (p && p.code === 'abort') ? '（说到一半停下了）' : '（她那边信号断了）';
+      }
+      measure();
+      return;
+    }
+  });
+
+  // 页面一就绪先量一次：主进程拿到真实高度再把窗口调到位，避免开局露出一截空窗
+  measure();
+})();
+</script>
+</body>
+</html>

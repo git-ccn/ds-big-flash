@@ -1,0 +1,28 @@
+{
+  "_说明": [
+    "把这个文件复制成 agent/mcp.config.json 才会生效（本文件只是样例，不会被读）。",
+    "⚠️ 不要复制成 agent/mcp.json：main.js 是 require('./agent/mcp')，Node 先试文件后试目录，",
+    "   同名 json 会顶掉 agent/mcp/index.js，启动报 `agentMcp.boot is not a function`。",
+    "servers 里每一项 = 一个 MCP server 进程。enabled:false 的不启动。",
+    "command 只写程序名或完整路径；参数一条一条放进 args，不要拼成一整串。",
+    "Windows 上写 npx 就行 —— 客户端会自动过一层 cmd.exe，不用写 npx.cmd。",
+    "没有 mcp.config.json 时项目照原样跑，web_search 走 bing/duckduckgo 兜底。"
+  ],
+  "servers": [
+    {
+      "name": "demo",
+      "command": "node",
+      "args": ["D:/company/ai-agent/server/src/services/mcp/servers/demo.mjs"],
+      "enabled": false,
+      "timeout_ms": 15000
+    },
+    {
+      "name": "my-websearch",
+      "command": "npx",
+      "args": ["-y", "换成这个包的真正名字"],
+      "enabled": false,
+      "timeout_ms": 20000,
+      "env": {}
+    }
+  ]
+}

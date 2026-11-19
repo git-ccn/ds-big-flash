@@ -1,0 +1,530 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<title>和鲸鱼娘说句话</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    position: relative;
+    font: 13px/1.6 "Microsoft YaHei UI", "PingFang SC", system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: rgba(16, 18, 25, 0.97);
+    color: #e6e8f0;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 14px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    user-select: none;
+    -webkit-font-smoothing: antialiased;
+  }
+  .bar {
+    flex: 0 0 auto;
+    height: 40px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 8px 0 13px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    -webkit-app-region: drag;
+  }
+  .dot {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: #4d7cfe; box-shadow: 0 0 8px rgba(77, 124, 254, 0.85);
+    flex: 0 0 auto;
+  }
+  .title { font-weight: 600; font-size: 13px; letter-spacing: 0.3px; }
+  .model-tag { font-size: 10.5px; color: #6d7385; padding: 1px 6px; border: 1px solid rgba(255,255,255,.08); border-radius: 5px; }
+  .spacer { flex: 1; }
+  .bar button {
+    -webkit-app-region: no-drag;
+    width: 26px; height: 26px;
+    display: flex; align-items: center; justify-content: center;
+    border: 0; border-radius: 7px;
+    background: transparent; color: #9aa1b5;
+    font-size: 15px; line-height: 1; cursor: pointer;
+    transition: background .12s, color .12s;
+  }
+  .bar button:hover { background: rgba(255, 255, 255, 0.08); color: #e6e8f0; }
+  .bar button:active { background: rgba(255, 255, 255, 0.12); }
+
+  .log {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 14px 13px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .log::-webkit-scrollbar { width: 6px; }
+  .log::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.12); border-radius: 3px; }
+  .log::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.2); }
+
+  /* 一行 = 我说的 / 系统提示。她的话不在这个窗口里 —— 那是头顶气泡的事 */
+  .row { display: flex; align-items: flex-start; gap: 7px; }
+  .row.me { justify-content: flex-end; }
+  .row.sys { justify-content: center; }
+
+  /* 气泡本体：这个窗口现在只剩「我」和系统提示用得上 */
+  .bubble {
+    position: relative;
+    max-width: 78%;
+    padding: 7px 11px;
+    border-radius: 13px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    user-select: text;
+  }
+
+  /* 我说的话：右侧蓝色气泡，右上角收窄 + 尖角 */
+  .row.me .bubble {
+    background: #3f6bf0;
+    color: #fff;
+    border-top-right-radius: 5px;
+    box-shadow: 0 2px 10px rgba(63, 107, 240, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  }
+  .row.me .bubble::before {
+    content: '';
+    position: absolute;
+    right: -5px; top: 10px;
+    width: 0; height: 0;
+    border: 6px solid transparent;
+    border-right-width: 0;
+    border-left-color: #3f6bf0;
+  }
+
+  /* 系统提示：居中小胶囊，不抢戏 */
+  .row.sys .bubble {
+    max-width: 92%;
+    padding: 5px 12px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.035);
+    border: 1px dashed rgba(255, 255, 255, 0.13);
+    color: #8a90a3;
+    font-size: 11.5px;
+    line-height: 1.55;
+    text-align: center;
+  }
+
+
+  .composer {
+    flex: 0 0 auto;
+    padding: 8px 10px 10px;
+    display: flex;
+    flex-wrap: wrap;            /* 让下面那条状态字独占一行，不挤输入框 */
+    gap: 8px;
+    align-items: flex-end;
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+  }
+
+  /* 输入框上方的一行状态字：她在说话时亮起来，告诉你话飘到头顶去了 */
+  .send-hint {
+    flex: 0 0 100%;
+    order: -1;
+    display: none;
+    color: #8fa4ff;
+    font-size: 11.5px;
+    line-height: 17px;
+  }
+  .send-hint.on { display: block; }
+  textarea {
+    flex: 1 1 auto;
+    resize: none;
+    min-height: 34px;
+    max-height: 96px;
+    padding: 8px 10px;
+    background: #191c26;
+    color: #e6e8f0;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 9px;
+    font: inherit;
+    line-height: 1.45;
+    outline: none;
+    user-select: text;
+  }
+  textarea:focus { border-color: rgba(63, 107, 240, 0.85); }
+  textarea::placeholder { color: #5c6275; }
+  #btnSend {
+    flex: 0 0 auto;
+    height: 34px;
+    padding: 0 14px;
+    border: 0;
+    border-radius: 9px;
+    background: #3f6bf0;
+    color: #fff;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background .12s, opacity .12s;
+  }
+  #btnSend:hover { background: #4a76f7; }
+  #btnSend.stop { background: #39405a; }
+  #btnSend:disabled { opacity: .45; cursor: default; }
+
+  /* ------------------------------------------------------------ 设置面板 */
+  .setup {
+    position: absolute;
+    inset: 0;
+    z-index: 9;
+    background: #10131b;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+    overflow-y: auto;
+  }
+  .setup.hidden { display: none; }
+  .setup h2 { margin: 0; font-size: 14px; font-weight: 600; }
+  .setup p { margin: 0; color: #8a90a3; font-size: 11.5px; line-height: 1.65; }
+  .setup p b { color: #b9c0d4; font-weight: 500; word-break: break-all; }
+  .badge {
+    display: block;
+    padding: 6px 9px;
+    border-radius: 8px;
+    font-size: 11.5px;
+    background: #1a1e2a;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    color: #9aa1b5;
+  }
+  .badge.ok { border-color: rgba(63, 191, 128, .35); color: #7fd6a5; }
+  .badge.warn { border-color: rgba(230, 170, 60, .35); color: #e0b45f; }
+  .badge.bad { border-color: rgba(230, 90, 90, .3); color: #e08a8a; }
+
+  .field { display: flex; flex-direction: column; gap: 6px; }
+  .field label { font-size: 11.5px; color: #9aa1b5; }
+  .field input[type=password], .field input[type=text] {
+    padding: 8px 10px;
+    background: #191c26;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 9px;
+    color: #e6e8f0;
+    font: inherit;
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 12px;
+    outline: none;
+    user-select: text;
+  }
+  .field input:focus { border-color: rgba(63, 107, 240, 0.85); }
+
+  .models { display: flex; gap: 8px; }
+  .model {
+    flex: 1;
+    padding: 8px 10px;
+    border-radius: 9px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: #191c26;
+    cursor: pointer;
+    transition: border-color .12s, background .12s;
+  }
+  .model:hover { border-color: rgba(255, 255, 255, 0.18); }
+  .model.on { border-color: #3f6bf0; background: #1b2338; }
+  .model b { display: block; font-size: 12px; font-weight: 600; }
+  .model span { display: block; font-size: 10.5px; color: #7c8398; margin-top: 1px; }
+
+  .actions { display: flex; gap: 8px; margin-top: auto; padding-top: 4px; }
+  .actions button {
+    flex: 1;
+    height: 32px;
+    border: 0;
+    border-radius: 9px;
+    background: #232838;
+    color: #cdd2e0;
+    font: inherit;
+    font-size: 12.5px;
+    cursor: pointer;
+  }
+  .actions button:hover { background: #2b3145; }
+  .actions button.primary { background: #3f6bf0; color: #fff; font-weight: 600; }
+  .actions button.primary:hover { background: #4a76f7; }
+  .hint { color: #7fd6a5; font-size: 11.5px; min-height: 16px; }
+</style>
+</head>
+<body>
+
+<header class="bar">
+  <span class="dot"></span>
+  <span class="title">DS鲸鱼娘</span>
+  <span class="model-tag" id="modelTag">flash</span>
+  <span class="spacer"></span>
+  <button id="btnGear" title="设置">⚙</button>
+  <button id="btnHide" title="收起（Esc）">×</button>
+</header>
+
+<main class="log" id="log"></main>
+
+<footer class="composer">
+  <div class="send-hint" id="sendHint">她正在头顶说话 ↗</div>
+  <textarea id="input" rows="1" placeholder="和她说句话… Enter 发送 / Shift+Enter 换行"></textarea>
+  <button id="btnSend">发送</button>
+</footer>
+
+<section class="setup hidden" id="setup">
+  <h2>设置</h2>
+  <span class="badge" id="keyState">检查中…</span>
+
+  <div class="field">
+    <label for="keyInput">DeepSeek API Key</label>
+    <input id="keyInput" type="password" placeholder="sk-…（粘贴后点保存）" autocomplete="off" spellcheck="false">
+  </div>
+  <div class="hint" id="hint"></div>
+
+  <p>Key 只存在这台电脑的 <b id="wherePath">userData</b> 目录里，用系统加密（Windows 走 DPAPI）保存，不写进 config.json，页面上也读不到。留空保存 = 删掉。</p>
+
+  <div class="field">
+    <label>模型</label>
+    <div class="models">
+      <div class="model" data-model="deepseek-flash">
+        <b>deepseek-flash</b>
+        <span>快、便宜 · 闲聊首选</span>
+      </div>
+      <div class="model" data-model="deepseek-v4-pro">
+        <b>deepseek-v4-pro</b>
+        <span>更聪明、贵一些</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="actions">
+    <button id="btnSaveKey" class="primary">保存 Key</button>
+    <button id="btnClearChat">清空对话</button>
+  </div>
+  <div class="actions">
+    <button id="btnBack">回到对话</button>
+  </div>
+</section>
+
+<script>
+(() => {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const log = $('log');
+  const input = $('input');
+  const btnSend = $('btnSend');
+  const setup = $('setup');
+  const hint = $('hint');
+
+  let st = { hasKey: false, model: 'deepseek-flash', keySource: 'none' };
+  let busy = false;        // 她的话不在这个窗口渲染，所以没有「当前气泡」这回事
+
+  /* -------------------------------------------------------------- 小工具 */
+  function atBottom() {
+    return log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+  }
+  function scrollToEnd(force) {
+    if (force || atBottom()) log.scrollTop = log.scrollHeight;
+  }
+
+  /* 这个列表只放「我」和系统提示。
+     她的话由主进程推给头顶气泡窗，不在这里留痕 —— 不然就还是聊天框那一套。 */
+  function addMsg(role, text) {
+    const row = document.createElement('div');
+    row.className = 'row ' + role;
+    const bubble = document.createElement('div');
+    bubble.className = 'bubble';
+    const txt = document.createElement('span');
+    txt.className = 'txt';
+    txt.textContent = text || '';
+    bubble.appendChild(txt);
+    row.appendChild(bubble);
+    log.appendChild(row);
+    scrollToEnd(true);
+    return { row, bubble, txt };
+  }
+
+  function welcome() {
+    log.textContent = '';
+    addMsg('sys', st.hasKey
+      ? '老大，说一句吧 —— 她会在自己头顶冒气泡回你。'
+      : '还没填 API Key。点右上角 ⚙ 填一个，就能和她聊天了。');
+  }
+
+  /* 输入框上方那行「她正在头顶说话」，说话期间一直亮着 */
+  function showHint(on) {
+    const el = $('sendHint');
+    if (el) el.classList.toggle('on', !!on);
+  }
+
+  function setBusy(v) {
+    busy = !!v;
+    btnSend.textContent = busy ? '停' : '发送';
+    btnSend.classList.toggle('stop', busy);
+  }
+
+  function autoGrow() {
+    input.style.height = 'auto';
+    input.style.height = Math.min(96, input.scrollHeight) + 'px';
+  }
+
+  /* ------------------------------------------------------------ 状态渲染 */
+  function renderState() {
+    const b = $('keyState');
+    if (st.keySource === 'env') {
+      b.textContent = '已配置 · 来自环境变量 DEEPSEEK_API_KEY（优先级最高）';
+      b.className = 'badge ok';
+    } else if (st.keySource === 'file') {
+      b.textContent = st.encrypted
+        ? '已配置 · 本机加密保存（DPAPI，只有这个 Windows 账户能解开）'
+        : '已配置 · 本机保存（系统不支持加密，已降级为 base64，注意别泄露这个文件）';
+      b.className = 'badge ' + (st.encrypted ? 'ok' : 'warn');
+    } else if (st.keySource === 'broken') {
+      b.textContent = '本地存着 key 但解不开（换了电脑或 Windows 账户？）请重新填一次';
+      b.className = 'badge warn';
+    } else {
+      b.textContent = '还没配置 API Key';
+      b.className = 'badge bad';
+    }
+    $('modelTag').textContent = st.model === 'deepseek-v4-pro' ? 'pro' : 'flash';
+    if (st.dataDir) $('wherePath').textContent = st.dataDir;
+    document.querySelectorAll('.model').forEach((el) => {
+      el.classList.toggle('on', el.dataset.model === st.model);
+    });
+  }
+
+  async function refreshState() {
+    st = await window.dsChat.state();
+    renderState();
+    return st;
+  }
+
+  /* -------------------------------------------------------------- 设置面板 */
+  function openSetup(msg) {
+    setup.classList.remove('hidden');
+    hint.textContent = msg || '';
+    refreshState().then(() => {
+      if (st.keySource !== 'env') setTimeout(() => $('keyInput').focus(), 30);
+    });
+  }
+  function closeSetup() {
+    setup.classList.add('hidden');
+    input.focus();
+  }
+
+  $('btnGear').onclick = () => openSetup('');
+  $('btnBack').onclick = () => closeSetup();
+  $('btnHide').onclick = () => window.dsChat.close();
+
+  $('btnSaveKey').onclick = async () => {
+    const k = $('keyInput').value.trim();
+    const r = await window.dsChat.setKey(k);
+    $('keyInput').value = '';
+    await refreshState();
+    if (!r || !r.ok) {
+      hint.textContent = '保存失败，看控制台日志';
+      return;
+    }
+    hint.textContent = k
+      ? (r.storage === 'dpapi' ? '已加密保存' : '已保存（未加密）')
+      : '已清空';
+    if (st.hasKey) {
+      welcome();
+      setTimeout(closeSetup, 500);
+    }
+  };
+
+  $('btnClearChat').onclick = async () => {
+    await window.dsChat.clear();
+    welcome();
+    hint.textContent = '对话已清空';
+  };
+
+  document.querySelectorAll('.model').forEach((el) => {
+    el.onclick = async () => {
+      await window.dsChat.setModel(el.dataset.model);
+      await refreshState();
+      hint.textContent = '已切到 ' + st.model;
+    };
+  });
+
+  /* ---------------------------------------------------------------- 发送 */
+  async function send() {
+    const text = input.value.trim();
+    if (!text) return;
+    /* 她正忙：这句话**可能**是对审批的回答（头顶气泡里刚问过「给不给」）。
+       照样发给主进程去判 —— 是回答就被吃掉（回来 ok），不是就拿 reason:'busy' 回来。
+       这里不 addMsg 也不 setBusy：审批回答不该在这条对话流里留一行。 */
+    if (busy) {
+      const a = await window.dsChat.send(text);
+      if (a && a.ok) { input.value = ''; autoGrow(); return; }
+      hint.textContent = (a && a.reason === 'unclear')
+        ? '没听出是给还是不给 —— 回「给」或「不给」'
+        : '她还在忙这一轮，等她说完了再发';
+      return;
+    }
+    if (!st.hasKey) { openSetup('先填一个 API Key 才能聊天。'); return; }
+
+    addMsg('me', text);
+    input.value = '';
+    autoGrow();
+
+    const r = await window.dsChat.send(text);
+    if (!r || !r.ok) {
+      setBusy(false);
+      if (r && r.reason === 'nokey') openSetup('Key 还没填。');
+      else if (r && r.reason === 'empty') hint.textContent = '';
+    }
+  }
+
+  btnSend.onclick = () => { if (busy) window.dsChat.abort(); else send(); };
+
+  input.addEventListener('input', autoGrow);
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();          // 中文输入法用 Enter 选词时 isComposing 为真，不能发出去
+      send();
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (!setup.classList.contains('hidden')) closeSetup();
+      else window.dsChat.close();
+    }
+  });
+
+  /* ------------------------------------------------------- 主进程推来的事件 */
+  window.dsChat.on((name, p) => {
+    if (name === 'chat:start') {
+      setBusy(true);
+      showHint(true);
+      return;
+    }
+
+    /* 她的回复由头顶气泡窗显示（见 main.js 的 bubbleSend）。
+       这里故意什么都不做 —— 不是漏了。 */
+    if (name === 'chat:delta') return;
+
+    if (name === 'chat:done') {
+      setBusy(false);
+      showHint(false);
+      if (p && p.usage) console.info('[chat] tokens', JSON.stringify(p.usage));
+      return;
+    }
+
+    if (name === 'chat:error') {
+      setBusy(false);
+      showHint(false);
+      /* 打断不算错误，不刷红字 */
+      if (!(p && p.code === 'abort')) addMsg('sys', '⚠ ' + ((p && p.message) || '出错了'));
+      return;
+    }
+
+    if (name === 'chat:focus') {
+      input.focus();
+      return;
+    }
+  });
+
+  /* ---------------------------------------------------------------- 启动 */
+  (async () => {
+    await refreshState();
+    welcome();
+    if (!st.hasKey) openSetup('第一次用，先填 API Key。只存在本机，记得别外传。');
+    else input.focus();
+  })();
+})();
+</script>
+</body>
+</html>

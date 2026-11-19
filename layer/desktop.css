@@ -1,0 +1,7 @@
+/* 桌面外壳注入样式：只改「窗口感」，不动模型渲染 */
+html, body { background: transparent !important; }
+body { cursor: default; }
+#stage { cursor: grab; }
+#stage:active { cursor: grabbing; }
+#handle { display: none !important; }
+* { -webkit-user-drag: none; }

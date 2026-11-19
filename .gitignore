@@ -1,0 +1,26 @@
+# ---- 依赖与构建产物 ----
+node_modules/
+release/
+dist/
+
+# ---- 运行时缓存 / 日志（Electron 运行后会生成） ----
+NVIDIA Corporation/
+.test-tmp-*/
+*.log
+umdlogs/
+
+# ---- 编辑器/脚本产生的备份（本项目历史上有一堆） ----
+*.bak
+*.bak-*
+*.orig
+*.rej
+
+# ---- 调试用的音频产物 ----
+*-test-*.mp3
+voice-test.mp3
+_mimo-test.mp3
+_mimo-*.mp3
+
+# ---- 其它 ----
+Thumbs.db
+.DS_Store
