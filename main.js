@@ -2,7 +2,7 @@
  * DS鲸鱼娘 · 鼠控版 —— 桌面外壳（Electron 主进程）
  *
  * 设计要点：
- *   1. 渲染层 100% 复用 ../鼠控版网页（一行没改的 pixi + live2d 实现）
+ *   1. 渲染层 100% 复用 鼠控版网页/（一行没改的 pixi + live2d 实现；素材不随仓库，见 pickWebRoot）
  *      —— 主进程起一个只绑 127.0.0.1 的静态服务器，页面照常 http 加载，
  *         file:// 下 fetch 被拦的问题自然不会出现。
  *   2. 窗口：无边框 + 全透明 + 置顶 + 不进任务栏，任务栏交给托盘图标。
@@ -14,7 +14,7 @@
 
 const {
   app, BrowserWindow, ipcMain, Menu, Tray, nativeImage, screen, shell, dialog, globalShortcut,
-  desktopCapturer,
+  desktopCapturer, powerMonitor,
 } = require('electron');
 const fs = require('fs');
 const path = require('path');
@@ -23,6 +23,9 @@ const dsai = require('./deepseek');
 const { planMoodActions, activeNames } = require('./mood-state');
 const catalog = require('./catalog');
 const idle = require('./idle');
+/* 没人理的时候她会不会主动开口（纯决策，见该文件头）。跟 idle.js 的分工：
+   那个管「动手」，这个管「动嘴」—— 什么时候能说、说什么类型、没人接怎么退避。 */
+const proactive = require('./proactive');
 const agentLoop = require('./agent/loop');
 const agentTools = require('./agent/tools');
 const agentGuard = require('./agent/guard');
@@ -34,6 +37,7 @@ const approveReply = require('./agent/approve-reply');
 const agentMcp = require('./agent/mcp');
 /* 长期记忆：跨会话把历史存下来 + 自动压缩（见 agent/memory.js）。纯 node，不碰 electron */
 const agentMemory = require('./agent/memory');
+const historyWindow = require('./agent/history-window');
 /* 截图存盘 / 清理（纯文件逻辑，不碰 electron）与看图（走 deepseek-flash，见文件头实测记录） */
 const agentShot = require('./agent/shot');
 const agentVision = require('./agent/vision');
@@ -66,11 +70,22 @@ app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
    必须在 app ready 之前设，之后设不生效。 */
 try { app.setPath('userData', path.join(app.getPath('appData'), 'ds-whale-desktop')); } catch (e) { /* 极端环境设不了就按默认走 */ }
 
-/* 网页目录在哪：源码直跑时是兄弟目录「鼠控版网页」；装成 exe 之后它被打包进
-   resources/鼠控版网页（见 package.json 的 build.extraResources）。 */
-const WEB_ROOT = app.isPackaged
-  ? path.join(process.resourcesPath, '鼠控版网页')
-  : path.resolve(__dirname, '..', '鼠控版网页');
+/* 网页目录在哪（渲染层 + Live2D 模型素材，含 model/c_0120）：
+     1. 装成 exe：resources/鼠控版网页 —— 打包时由 extraResources 带上的只读副本；
+     2. 源码直跑：本目录下的 鼠控版网页/ —— 素材不随仓库分发（CC BY-NC-SA 4.0），
+        clone 下来的人把素材放进这里就能跑，这是推荐位置；
+     3. 源码直跑：兄弟目录 ../鼠控版网页 —— 老布局，兼容把两版并排放的开发机。
+   判定标准是 index.html 真的在，不看目录在不在：空壳目录（只剩说明文件）不算数。 */
+function pickWebRoot() {
+  const cands = app.isPackaged
+    ? [path.join(process.resourcesPath, '鼠控版网页')]
+    : [path.join(__dirname, '鼠控版网页'), path.resolve(__dirname, '..', '鼠控版网页')];
+  for (const p of cands) {
+    try { if (fs.existsSync(path.join(p, 'index.html'))) return p; } catch (e) { /* 读不了就当没有 */ }
+  }
+  return cands[cands.length - 1];   // 都没有：返回最后一个，让启动时的报错框把话说清楚
+}
+const WEB_ROOT = pickWebRoot();
 const LAYER_DIR = path.join(__dirname, 'layer');
 const SMOKE = process.argv.includes('--smoke');      // --smoke：自检模式，跑完自动退出
 const DIAG = process.argv.includes('--diag');       // --diag：拖动链路诊断
@@ -79,6 +94,7 @@ const MOOD_PROBE = process.argv.includes('--mood-probe'); // --mood-probe：表�
 const IDLE_PROBE = process.argv.includes('--idle-probe'); // --idle-probe：闲置演出专项自检
 const MOTION_PROBE = process.argv.includes('--motion-probe'); // --motion-probe：动画时钟专项自检
 const POSE_PROBE = process.argv.includes('--pose-probe'); // --pose-probe：动作收场后姿势有没有还原
+const PROACTIVE_PROBE = process.argv.includes('--proactive-probe'); // --proactive-probe：主动搭话专项自检
 const IDLE_PROBE_ROUNDS = 3;                          // 自检跑几轮就退出
 
 let win = null;
@@ -121,6 +137,20 @@ const DEFAULT_CFG = {
    *   'open'   —— 不问，也不拦。连 format / taskkill / 通配符删除 / 盘符根 都照样跑。
    * 落盘是刻意的：这是老大自己按下的开关，重启应该还是他选的那一档。 */
   approveMode: 'normal',
+  /* 主动搭话：没事也自己凑过来说两句。老大要的「活人感」就在这一项 ——
+     以前她只有被问才回，安静得像张会呼吸的壁纸。
+     静音时段刻意不给界面调：调错了她会变得很烦，而嫌烦的人不会去翻
+     config.json，他会直接右键关掉整个功能。 */
+  proactive: true,
+  proactiveIdleMin: 10,            // 静默多久开始想开口（实际在 0.8~1.5 倍之间随机）
+  proactiveMaxPerDay: 10,          // 一天最多主动说几句（0 = 不限）
+  proactiveModel: true,            // false = 只用本地台词池，一个 token 都不花
+  proactiveQuietHours: [23.5, 8],  // 静音时段：只动手，不动嘴
+  /* C 档：说话前先瞥一眼屏幕（截图 → deepseek-flash 认一下 → 那句话能落在
+     具体的事上）。默认关，而且必须是老大自己在菜单里按开的 ——
+     这是全项目唯一一个「会主动把屏幕内容发到上游」的功能。
+     开了之后图**不落盘**（见 proactivePeek），和 screenshot 工具那条不是一回事。 */
+  proactiveLook: false,
 };
 let cfg = Object.assign({}, DEFAULT_CFG);
 
@@ -140,7 +170,7 @@ function saveCfg(patch) {
     Object.assign(cfg, patch);
     Object.keys(patch).forEach((k) => cfgTouched.add(k));
   }
-  if (SMOKE || DIAG || PROBE) return;   // 自检不落盘，别改用户真实窗口位置
+  if (SMOKE || DIAG || PROBE || PROACTIVE_PROBE) return;   // 自检不落盘，别改用户真实窗口位置
   try {
     /* 写之前先把磁盘上那份读回来合并。cfg 是启动那一刻加载的，而 config.json
        可能是我们在开着的时候被手改的（加个 workspace、贴个 key）—— 整份覆盖会把它
@@ -338,7 +368,39 @@ let idleSeq = 0;             // 并发保护：老大一开口就 ++，正在进
 let idlePlaying = false;     // 手上正演着东西
 let menuCatalog = null;      // 网页上报的清单，闲置挑件就从这里挑
 
-const CHAT_HISTORY_LIMIT = 12;    // 6 轮，再多丢最旧的（这是**提示词窗口**，不是存储上限）
+/* -- 主动搭话（她没事也自己凑过来说两句）--------------------------------
+ * 和闲置演出是两条独立的时间线：那条只管动手，这条管动嘴。
+ * 为什么不合进 idlePlay：说话要过模型、要占气泡和语音，还要判断一堆
+ * 只有「开口」才在意的事（老大正在忙、审批挂着、输入条开着）——
+ * 混进去会把那套已经调好的开关带乱。 */
+/* 抓屏函数的引用（在 whenReady 里赋上）。主动搭话的「瞥一眼」复用它，
+   但**不落盘** —— 见 proactivePeek。 */
+let screenGrab = null;
+
+/* 上一次「瞥一眼」的结果，只给诊断看，不参与任何判断。
+   这条路上所有失败都是静默返回空串的（故意的：看不成就照常说话），
+   代价是「没看」和「看了没提」在老大眼里长得一模一样。得留个痕迹。 */
+let proactiveLastPeek = null;   // { at, ok, seen, why }
+
+let proactiveTimer = null;        // 下一次「看一眼能不能开口」的闹钟
+let proactiveAt = 0;              // 那把闹钟定在什么时候（只给日志看）
+let proactiveDueAt = 0;           // 最早可以开口的时刻（静默够久 + 有退避）
+let proactiveLastUserAt = Date.now();   // 老大最后一次有动静
+let proactiveLastAt = 0;          // 她最后一次真开口
+let proactiveBusy = false;        // 正在想词（不占 chatBusy：老大一开口就让路）
+let proactiveCtrl = null;         // 这一轮想词的 { cancelled }
+let proactiveSeq = 0;             // 作废用：收回时 ++，正在等模型的那轮自己作废
+let proactivePending = null;      // { text, at } 她说过、还没人接的那句
+let proactiveMiss = 0;            // 连着几次没人接（退避用）
+let proactiveToday = { day: '', count: 0, greeted: '' };   // 今天说了几句 / 打过招呼没
+let proactiveSaid = [];           // 最近说过的几句，别重复
+let proactiveTicks = 0;           // 只给 --proactive-probe 用：数「判定真跑过几次」
+
+/* 提示词窗口：**不按条数**设上限，按字数封顶（老大 2026 说「不要这个 12 条了，不限制」）。
+ * 32000 字 ≈ 2 万 token，128K 窗口里留足余量；真塞爆了 DeepSeek 会直接 400，
+ * 那时候她不是记得多，是一句话都回不出来 —— 所以字数这道刹车不能拆。
+ * 超了从最旧的丢，丢掉的都进了 mem.recent，压缩后变长期要点，不是扔了就没了。 */
+const CHAT_HISTORY_CHARS = 32000;
 const MEMORY_QUIT_WAIT = 3500;    // 退出时最多等记忆压缩这么久（模型 2.5s + 落盘余量），到点硬退
 const CHAT_MOOD_COOLDOWN = 4000;  // 关键词兜底两次之间至少隔 4s，别让她表情鬼畜
 const CHAT_MOOD_HOLD = 3000;      // 情绪表情只挂 3 秒就散，回到原来的样子
@@ -695,6 +757,20 @@ function bubbleAskEnd() {
  */
 let voiceSeq = 0;
 
+/* 火山的「资源」和「音色」是两套东西，必须对上：
+     官方音色（*_bigtts） → seed-tts-2.0
+     复刻音色（S_xxx）     → seed-icl-2.0
+   配错服务端不分青红皂白，一律回 55000000「音色不匹配」，报错里也看不出是这个原因。
+   所以这里按音色自己推一遍，不再无条件信 cfg.volcanoResourceId ——
+   老大在菜单里换音色时不会记得还要同步改另一项。 */
+function volcanoResourceOf(voiceName, configured) {
+  const n = String(voiceName == null ? '' : voiceName).trim();
+  if (/^S_[A-Za-z0-9]+$/.test(n)) return 'seed-icl-2.0';
+  const c = String(configured == null ? '' : configured).trim();
+  /* 配置里还留着复刻的资源（刚切回官方音色就会这样），得让开 */
+  return c && !/^seed-icl/.test(c) ? c : 'seed-tts-2.0';
+}
+
 function voiceSay(raw) {
   if (!cfg.voice) return;
   /* 标记（[use:脸红]）是动作不是台词，念出来会很怪 —— 剥掉再送合成 */
@@ -710,7 +786,7 @@ function voiceSay(raw) {
       apiKey: cfg.volcanoApiKey,
       appid: cfg.volcanoAppId,
       token: cfg.volcanoToken,
-      resourceId: cfg.volcanoResourceId,
+      resourceId: volcanoResourceOf(cfg.voiceName, cfg.volcanoResourceId),
     },
     breeze: {
       apiKey: cfg.breezeApiKey,
@@ -992,8 +1068,9 @@ function registerSayHotkey() {
 
 async function chatReset() {
   history = [];
-  /* 只清这次聊的，长期要点留着 —— 老大点「清空对话」是要重新开一段，
-     不是要把她洗脑。真要连要点一起忘：删掉 memory.json.gz，或调 mem.forget()。 */
+  /* 只清这次聊的，长期要点**和老大交代的事**都留着 —— 老大点「清空对话」
+     是要重新开一段，不是要把她洗脑。真要彻底忘：删掉 memory.json.gz，或调 mem.forget()
+     （reset 只动 recent，pins/points 只有 forget 才清，这条在 memory.js 里是一对明确的分工）。 */
   if (mem) mem.reset();
   lastMoodAt = 0;
   /* 顺手把挂着的表情和定时器收干净，不然清空对话后她还顶着一张脸。
@@ -1013,10 +1090,12 @@ async function chatReset() {
 
 function pushHistory(role, text) {
   const t = String(text || '');
-  history.push({ role: role, content: t });
-  /* 这里的 shift() 只动**提示词窗口**（12 条），不动记忆：
-     被挤出去的那些进 mem 的 recent，攒够了压成要点，不再是"扔了就没了"。 */
-  while (history.length > CHAT_HISTORY_LIMIT) history.shift();
+  /* at 只有主动搭话在用：判断这几条还算不算「刚才那段对话」。
+     没它的话，模型看到的就是一段没有时间轴的对话，只能当成刚聊过。 */
+  history.push({ role: role, content: t, at: Date.now() });
+  /* 条数不设限，只按字数封顶 —— 见 agent/history-window.js 顶上那段注释。
+     窗口裁掉的正文不会消失：下面 mem.push 已经收进去了，攒够了压成要点。 */
+  history = historyWindow.trim(history, CHAT_HISTORY_CHARS);
   if (!mem) return;
   mem.push(role, t);
   if (mem.needsCompact()) scheduleCompact();
@@ -1291,10 +1370,15 @@ function idleStop() {
   for (const n of wears) queueIdleOff(n);
 }
 
-/* 老大有动静了：收手，并重新开始数那 1 分钟 */
-function touchActivity() {
+/* 老大有动静了：收手，并重新开始数那 1 分钟。
+ *
+ * byUser=true 才是「老大真的动了」。只有这种会重置主动搭话的静默计时；
+ * 她自己说完话也会走一趟这里（得先收掉手上的闲置演出），那种要是也算
+ * 进去，她等于自己给自己续命，永远等不到「该开口」的那一刻。 */
+function touchActivity(byUser) {
   idleStop();
   idleArm(idleFirstDelay());
+  if (byUser) noteUserActivity();
 }
 
 async function idlePlay() {
@@ -1357,6 +1441,905 @@ async function idlePlay() {
     }
     idleArm(idleGapMs());
   }, idleHoldMs());
+}
+
+/* ------------------------------------------------ 她没事也自己来说两句
+ * 老大原话：「现在她只有被问才回，没事也主动问两句」。idle.js 那套只让她动，
+ * 不让她说，这里补上嘴。
+ *
+ * 一条独立的时间线：
+ *   静默够久 → 看一眼能不能开口 → 能就调一次模型说一句
+ *   → 气泡 + 语音（跟正常回复**同一个出口**）→ 挂下一把闹钟
+ *
+ * 五条硬规矩，每条都是被现实逼出来的：
+ *   1. 老大永远优先。她正在想词时老大开口，立刻 dsai.abort() 收回 —— 不能让他
+ *      发一句话收到「我正忙」。所以这里**不占 chatBusy**，只占 proactiveBusy。
+ *   2. 审批挂着时绝不开口。审批气泡是 bubblePin 钉住的，她一说话就把
+ *      「要你批什么」顶掉，老大就只能盲批。
+ *   3. 说话那一刻先 touchActivity()：不能一边换装一边说话。
+ *   4. 她自己说完**不能**重置静默计时（那是 touchActivity(true) 的事），否则她自己
+ *      给自己续命，等不到下一次。
+ *   5. 记忆压缩在跑的时候不许插队：dsai.stream 一进来就 abort()，凑上去就把
+ *      人家正在压的那次掐了（memoryAsk 那边同样的坑，main.js:1039 有注释）。
+ */
+const PROACTIVE_MAX_TOKENS = 200;          // 就一句话，200 够到天上去
+const PROACTIVE_MODEL_TIMEOUT = 30000;     // 整轮预算：够她自己搜一次再开口。超了用台词池兜底
+const PROACTIVE_MAX_STEPS = 3;             // 最多三步（搜 → 看/再搜 → 说）。每多一步就多烧一次调用
+const PROACTIVE_TOOL_MAX_TOKENS = 900;     // 工具轮的输出额度。200 装不下 tool_calls 的 arguments
+/* 主动搭话只给这两个工具。
+ * ⚠ 这是**没人看着的时候**在跑：给 run_command 等于让程序在老大不知情时动他的电脑，
+ *   给 write_file 同理；screenshot 也不给 —— 那一份是拍给他看的（会落盘、会在气泡里
+ *   弹图），主动轮不该自己按快门。要看屏幕走 proactivePeek()，那条不落盘，只交回
+ *   一句「他在做 X」的文字。 */
+const PROACTIVE_TOOLS = ['web_search', 'web_fetch'];
+const PROACTIVE_PENDING_WINDOW = 10 * 60000;   // 她说完 10 分钟内老大回话，算在回她
+const PROACTIVE_HISTORY_TAIL = 4;          // 带上最近两句对话，她才接得上话头
+
+/* 静默区间的下限缩放：cfg 里填 10 分钟，实际落在 8~15 分钟（人不会掐着表说话） */
+function proactiveRange() {
+  if (PROACTIVE_PROBE) return [10 * 60000, 10 * 60000];   // 自检里只手动点火，别自己响
+  const base = Math.max(1, Number(cfg.proactiveIdleMin) || 10) * 60000;
+  return [Math.round(base * 0.8), Math.round(base * 1.5)];
+}
+
+/* 老大离开键盘多久了（秒）。用来分辨「他看见了但没理她」和「他根本不在」：
+   后者不算她那句没人接 —— 否则他出门一趟回来，她已经把自己退避成一小时一句了。
+   powerMonitor 只在 app ready 之后可用，所以整段 try 掉，拿不到就当 0（人在）。 */
+function systemIdleSec() {
+  try {
+    if (!powerMonitor || typeof powerMonitor.getSystemIdleTime !== 'function') return 0;
+    return Math.max(0, Number(powerMonitor.getSystemIdleTime()) || 0);
+  } catch (e) { return 0; }
+}
+
+/* cfg.proactiveMaxPerDay 的读法只有这一处。菜单、判定、诊断三处各写一遍的话，
+   迟早出现「菜单显示不限、判定却按 10 算」这种最难查的偏差。
+   0 或负数 = 不限；没填、空串、填坏了 = 默认值。
+   ⚠️ 别写成 Number(x) || 默认值 —— Number('') 和 Number(0) 都是 0，
+   那样子把「不限」顶成 10，菜单上选了不限实际只有十句。 */
+function proactiveMaxN() {
+  const raw = cfg.proactiveMaxPerDay;
+  if (raw === undefined || raw === null || raw === '') return proactive.P.MAX_PER_DAY;
+  const v = Number(raw);
+  if (!Number.isFinite(v)) return proactive.P.MAX_PER_DAY;
+  const n = Math.round(v);
+  return n <= 0 ? 0 : n;
+}
+
+/* 判定用的上下文。tick 和「她现在为什么不说」共用一份 —— 两处各拼一遍的话，
+   迟早会出现「诊断说能说、实际不说」这种最难查的偏差。 */
+function proactiveCtx(now) {
+  const t = Number(now) || Date.now();
+  return {
+    enabled: cfg.proactive !== false,
+    now: t,
+    lastUserAt: proactiveLastUserAt,
+    dueAt: proactiveDueAt,
+    todayCount: proactiveToday.count,
+    maxPerDay: proactiveMaxN(),
+    missStreak: proactiveMiss,
+    quiet: proactiveQuiet(),
+    greetedToday: !!proactiveToday.greeted,
+    busy: {
+      chat: chatBusy || !!compacting || proactiveBusy,   // 她正在想词：别开第二轮
+      approval: !!pendingApprove,
+      input: !!(sayWin && !sayWin.isDestroyed() && sayWin.isVisible()),
+      voice: voicePlaying,
+      idlePlaying: idlePlaying,
+      hidden: !win || win.isDestroyed() || !win.isVisible(),
+    },
+  };
+}
+
+function proactiveQuiet() {
+  const q = cfg.proactiveQuietHours;
+  return (Array.isArray(q) && q.length === 2) ? q : proactive.P.QUIET;
+}
+
+function proactiveDayInit(now) {
+  const d = proactive.dayKey(now);
+  if (proactiveToday.day !== d) proactiveToday = { day: d, count: 0, greeted: '' };
+  return proactiveToday;
+}
+
+/* 老大动了：这是唯一会重置「静默计时」的地方 */
+function noteUserActivity() {
+  const now = Date.now();
+  proactiveLastUserAt = now;
+  proactiveDayInit(now);
+  proactivePending = null;      // 她刚问的那句被接上了
+  proactiveMiss = 0;            // 退避清零
+  proactiveDueAt = proactive.nextDueAt({
+    lastUserAt: proactiveLastUserAt,
+    lastProactiveAt: proactiveLastAt,
+    missStreak: proactiveMiss,
+    range: proactiveRange(),
+  });
+  proactiveArm(proactiveDueAt - now);
+}
+
+/* 挂下一把闹钟。最长 5 分钟醒一次：「等到明天 / 等到静音结束」那种建议值可能有
+   好几个小时，一把 sleep 过去容易在跨零点、改配置、休眠唤醒之后错位。 */
+function proactiveArm(ms) {
+  if (proactiveTimer) { clearTimeout(proactiveTimer); proactiveTimer = null; }
+  if (cfg.proactive === false) return;
+  const now = Date.now();
+  const wait = Math.max(1500, Math.min(Math.round(Number(ms) || 0), 5 * 60000));
+  proactiveAt = now + wait;
+  proactiveTimer = setTimeout(() => {
+    proactiveTimer = null;
+    proactiveTick().catch((e) => {
+      console.error('[proactive] 判断出错：' + ((e && e.message) || e));
+      proactiveArm(120000);
+    });
+  }, wait);
+}
+
+function proactiveStop() {
+  if (proactiveTimer) { clearTimeout(proactiveTimer); proactiveTimer = null; }
+}
+
+/* 老大开口了：她正在想词就立刻收回（不占 chatBusy 正是为了这一刻） */
+function proactiveCancel(why) {
+  proactiveSeq++;                       // 正在等模型的那一轮作废
+  if (!proactiveBusy) return;
+  proactiveBusy = false;
+  if (proactiveCtrl) {
+    proactiveCtrl.cancelled = true;
+    /* 先拉信号线，再掐 HTTP。她可能正卡在 runTurn 的第 2 步上（在等搜索结果、
+       或者刚拿到结果准备开口），那时候没有请求在飞，dsai.abort() 掐不到东西，
+       循环会自顾自继续跑到这一步结束。 */
+    if (typeof proactiveCtrl.abort === 'function') {
+      try { proactiveCtrl.abort(); } catch (e) { /* 已经断了 */ }
+    }
+    proactiveCtrl = null;
+  }
+  try { dsai.abort(); } catch (e) { /* 没在飞就算了 */ }
+  console.log('[proactive] 收回去了：' + why);
+}
+
+/* history 里最后一句老大说的话，连带它是什么时候说的。
+ * 时间戳决定这句话还能不能当「话头」用：昨天提的那个 bug，今天不能再当成
+ * 刚说过的事接上去。没有 at 的老消息返回 0，调用方按「时间未知」处理。 */
+function lastUserTurn() {
+  for (let i = history.length - 1; i >= 0; i--) {
+    const h = history[i];
+    if (h && h.role === 'user' && h.content) {
+      return { text: String(h.content).slice(0, 80), at: Number(h.at) || 0 };
+    }
+  }
+  return null;
+}
+
+/* 这一轮要说的话要用到的上下文。
+ *
+ * 抽成函数是为了能测：这里唯一有判断的地方就是「上一句老大的话还算不算话头」，
+ * 而它判错了不会报错 —— 只会让她今天头一句接上昨天的原话，听起来很突兀。
+ *   fresh → 原文递过去当话头
+ *   不 fresh → 原文撤掉，只给「上次聊天是多久以前」 */
+function proactiveTalkInfo(kind, now) {
+  const t = Number(now) || Date.now();
+  const turn = lastUserTurn();
+  const fresh = !!(turn && turn.at && t - turn.at <= proactive.P.FRESH);
+  return {
+    kind: kind,
+    minutes: Math.round((t - proactiveLastUserAt) / 60000),
+    lastUserLine: fresh ? turn.text : '',
+    lastTalkAgo: turn ? proactive.agoText(turn.at, t) : '',
+    avoid: proactiveSaid.slice(-proactive.P.LINES_KEEP),
+  };
+}
+
+async function proactiveTick() {
+  const now = Date.now();
+  proactiveTicks++;
+  proactiveDayInit(now);
+
+  /* 她上一条主动的话一直没人接：记一笔，下一次就隔远一点 */
+  if (proactive.isMiss(proactivePending, now)) {
+    /* 「他不在键盘前」不算没接：那种情况他根本没机会看见她说了什么。
+       否则他出门一趟回来，她已经把自己退避成一小时一句了。 */
+    const idleSec = systemIdleSec();
+    if (idleSec >= 90) {
+      proactivePending.at = now;                    // 续期，人回来了再看还接不接
+      console.log('[proactive] 上一条没人接，但老大离开键盘 ' + idleSec + ' 秒了，这句不算');
+    } else {
+      proactivePending = null;
+      proactiveMiss++;
+      console.log('[proactive] 上一条没人接（第 ' + proactiveMiss + ' 次），下次隔远一点');
+    }
+  }
+
+  const p = proactive.plan(proactiveCtx(now));
+
+  if (PROACTIVE_PROBE) {
+    console.log('[proactive-probe] 判定：' + (p.speak ? '开口（' + p.kind + '）' : '不说（' + p.why + '）')
+      + '｜静默 ' + Math.round((now - proactiveLastUserAt) / 1000) + ' 秒'
+      + '｜今天 ' + proactiveToday.count + ' 句｜没接 ' + proactiveMiss + ' 次');
+  }
+
+  if (!p.speak) { proactiveArm(p.waitMs); return; }
+  await proactiveSpeak(p.kind);
+}
+
+/* 瞥一眼屏幕，拿回一句「他在干嘛」（C 档，cfg.proactiveLook）。
+ *
+ * 三条边界，缺一条就不该做这件事：
+ *   1. 默认关。这是唯一会把老大屏幕发出去的功能，开关必须是他自己按的。
+ *   2. **不落盘**：走 screenGrab + vision.ask({image})，不经过 shot.capture()。
+ *      那一份是给 screenshot 工具用的（图是老大让它截的），这条不是。
+ *   3. 任何一步失败都返回空串，不抛、不打红字 —— 看不到就照常说话，
+ *      不能因为「没看清屏幕」把这一句也憋回去。
+ *
+ * 花的是真钱（一次 flash 视觉调用），所以跟着 proactiveModel 一起关：
+ * 句子走台词池时用不上画面，白看。 */
+async function proactivePeek() {
+  /* 开关关着就一步都不走，也不留记录 —— 否则诊断里永远是「上次：开关是关的」，纯噪音。 */
+  if (cfg.proactiveLook !== true) return '';
+  const r = await peekOnce();
+  proactiveLastPeek = { at: Date.now(), ok: r.ok, seen: r.seen || '', why: r.why || '' };
+  if (!r.ok) console.log('[proactive] 没看成：' + (r.why || '原因不明'));
+  else if (!r.seen) console.log('[proactive] 看了，但没认出你在做什么');
+  else console.log('[proactive] 瞥了一眼：' + r.seen);
+  return r.ok ? (r.seen || '') : '';
+}
+
+/* 真去看一眼。把「看到什么」和「为什么没看到」分开回 ——
+   上层要拿这两个写诊断行；一律返回空串就永远说不清卡在哪。 */
+async function peekOnce() {
+  if (cfg.proactiveModel === false) return { ok: false, why: '句子走台词池，用不上画面' };
+  if (typeof screenGrab !== 'function') return { ok: false, why: '截图后端没初始化' };
+  const k = dsai.getApiKey();
+  if (!k || !k.key) {
+    return { ok: false, why: k && k.source === 'broken' ? '本地存的 key 解不开（换过机器？）' : '没有 API key' };
+  }
+
+  let buf = null;
+  try {
+    /* 1280 宽够了：服务端反正会缩，主动搭话要的是「在干嘛」，不是认小字。 */
+    const r = await screenGrab({ index: 0, maxWidth: 1280 });
+    if (!r || !r.ok || !Buffer.isBuffer(r.png) || !r.png.length) {
+      return { ok: false, why: '抓屏失败：' + ((r && r.text) || '返回形状不对') };
+    }
+    buf = r.png;
+  } catch (e) {
+    return { ok: false, why: '抓屏抛错：' + ((e && e.message) || e) };
+  }
+
+  try {
+    const v = await agentVision.ask({
+      image: buf,
+      question: proactive.peekQuestion(),
+      key: k.key,
+      timeoutMs: 20000,          // 主动搭话等不了 60 秒
+    });
+    if (!v || !v.ok) return { ok: false, why: '看图失败：' + ((v && v.text) || '原因不明') };
+    const seen = proactive.cleanPeek(v.text);
+    return { ok: true, seen: seen, why: seen ? '' : '画面认不出你在做什么' };
+  } catch (e) {
+    return { ok: false, why: '看图抛错：' + ((e && e.message) || e) };
+  }
+}
+
+async function proactiveSpeak(kind) {
+  const mySeq = ++proactiveSeq;
+  const now = Date.now();
+  proactiveLastAt = now;
+  proactiveToday.count++;
+  const info = proactiveTalkInfo(kind, now);
+
+  /* C 档：说话前先瞥一眼屏幕（默认关）。放在组完 info、调模型之前 ——
+     这几秒里老大要是开口了，下面 mySeq 那道检查会让整轮作废，
+     最多白花一次看图的钱，不会说出半截话。 */
+  const peeked = await proactivePeek();
+  if (mySeq !== proactiveSeq) {
+    console.log('[proactive] 看屏幕那会儿老大开口了，这一轮不说了');
+    return;
+  }
+  if (peeked) info.screen = peeked;
+
+  let text = '';
+  if (cfg.proactiveModel !== false) text = await proactiveAskModel(info);
+  if (mySeq !== proactiveSeq) {                 // 想词期间老大开口了：这一轮作废
+    console.log('[proactive] 这一轮被打断，不说了');
+    return;
+  }
+  if (!text) text = proactive.pickLine(kind, { avoid: info.avoid });   // 兜底台词池
+  text = proactive.cleanSay(text);
+
+  /* 她不想说 —— 这是设计里就给她的权利，不是失败 */
+  if (!text) {
+    console.log('[proactive] 这一轮她不想说，20 分钟后再看');
+    proactiveArm(20 * 60000);
+    return;
+  }
+
+  if (kind === 'greet_morning' || kind === 'greet_night') proactiveToday.greeted = kind;
+  proactiveSaid.push(text);
+  while (proactiveSaid.length > 12) proactiveSaid.shift();
+  proactivePending = { text: text, at: Date.now() };
+  console.log('[proactive] 开口（' + kind + '）：' + text);
+
+  touchActivity();          // 先收掉手上的闲置演出：不能一边换装一边说话
+  voiceSilence();           // 上一句还在念就别叠上去
+  pushHistory('assistant', text);
+  try {
+    await bubbleStart();
+    bubbleDone(text, false);
+  } catch (e) {
+    console.error('[proactive] 气泡没出来：' + ((e && e.message) || e));
+  }
+  if (cfg.voice !== false) voiceSay(text);
+
+  proactiveDueAt = proactive.nextDueAt({
+    lastUserAt: proactiveLastUserAt,
+    lastProactiveAt: proactiveLastAt,
+    missStreak: proactiveMiss,
+    range: proactiveRange(),
+  });
+  proactiveArm(proactiveDueAt - Date.now());
+}
+
+/* 主动轮的 system：人格 → 她记得的事 → 「这会儿你也能自己动手」。
+ *
+ * 为什么还是**不给完整的 toolProtocol**：那 21 条讲的几乎全是「老大问了你该怎么查」
+ * 「不许反问、先搜一轮」这类规矩，在没人问的场景里一句都对不上 —— 喂进去只会把她
+ * 摆成「等着被提问」的姿势。所以只用 dsai.proactiveToolHint() 补最短的一段：
+ * 能搜、搜只有什么目的、没搜到不许装作搜到。
+ * （工具本身怎么用不用在这儿教：tools 数组里的 description 已经写全了。） */
+function proactiveSystem(info) {
+  return dsai.persona() + (mem ? mem.promptBlock() : '') + dsai.proactiveToolHint();
+}
+
+/* 只喂「还算同一段对话」的最近几条。原来是无条件 slice(-4)：
+ * 桌宠常年挂着，昨天半夜那四句今早还在 history 里，于是今天头一句就
+ * 接着昨天的原话往下说 —— 她会以为那是刚才。 */
+function proactiveHistory() {
+  const out = [];
+  const tail = proactive.freshTurns(history, PROACTIVE_HISTORY_TAIL, Date.now(), proactive.P.FRESH);
+  for (const h of tail) {
+    if (!h || !h.content) continue;
+    out.push({ role: h.role === 'assistant' ? 'assistant' : 'user', content: String(h.content) });
+  }
+  return out;
+}
+
+/* 整份请求（system + history + 那一句「该你开口了」）。
+ * 真跑的时候**不用它** —— runTurn 要 system 和 history 分开给，工具往返得由它自己
+ * 往中间插。留着是给自检和「她现在为什么不说」看的：那是人肉核对提示词用的。 */
+function proactiveMessages(info) {
+  const out = [{ role: 'system', content: proactiveSystem(info) }];
+  for (const h of proactiveHistory()) out.push(h);
+  out.push({ role: 'user', content: dsai.proactivePrompt(info) });
+  return out;
+}
+
+/* 问出那一句话 —— 允许她自己先动一次手（搜一下），再开口。
+ *
+ * 为什么走 agentLoop.runTurn，而不是像以前那样裸调一次模型：她要搜，就得有
+ * 「要工具 → 拿到结果 → 再说」这个往返，而那套循环里的护栏（时间预算、收口轮、
+ * 工具往返不流进历史）**每一条主动轮同样需要**。自己再写一遍只会漏掉其中几条，
+ * 而且是在没人看着的时候漏。
+ *
+ * 失败一律 resolve('')，让调用方走台词池兜底：主动说句话失败不该在控制台留一屏
+ * 红字，更不该让老大看到「出错了」。 */
+function proactiveAskModel(info) {
+  const k = dsai.getApiKey();
+  if (!k.key) return Promise.resolve('');
+  if (chatBusy || compacting) return Promise.resolve('');   // 别掐别人的请求
+
+  proactiveBusy = true;
+  const ctrl = { cancelled: false };
+  proactiveCtrl = ctrl;
+  /* 给 runTurn 一根自己的信号线。老大一开口，proactiveCancel() 会调 dsai.abort()
+   * 掐掉**正在飞的那次 HTTP 请求**，但那管不到循环本身 —— 她可能正卡在第 2 步，
+   * 或者刚拿到搜索结果准备开口。这根线负责让循环也知道别往下走了。 */
+  const ac = new AbortController();
+  ctrl.abort = () => { try { ac.abort(); } catch (e) { /* 已经断了 */ } };
+
+  const settle = () => {
+    proactiveBusy = false;
+    if (proactiveCtrl === ctrl) proactiveCtrl = null;
+  };
+
+  /* 一次模型调用。主动轮**不上屏**：中间那些「我搜一下」一个字都不该冒出来，
+   * 只认最后那句（它由 proactiveSpeak 那里统一出气泡）。 */
+  const ask = (req) => new Promise((resolve) => {
+    const toolRound = Array.isArray(req.tools) && req.tools.length > 0;
+    dsai.stream({
+      apiKey: k.key,
+      model: dsai.model(),
+      messages: req.messages,
+      tools: toolRound ? req.tools : null,
+      maxTokens: toolRound ? PROACTIVE_TOOL_MAX_TOKENS : PROACTIVE_MAX_TOKENS,
+      onDelta: () => {},
+      onDone: (res) => resolve({
+        text: res.text, toolCalls: res.toolCalls, aborted: res.aborted,
+        truncated: !!res.truncated,      // 被 max_tokens 掐断的，交给 loop 处置
+      }),
+      onFail: (err) => resolve({
+        /* 带上已经吐出来的正文：撞硬闸时那半句要不要用，由下面 aborted 那道判断 ——
+           在这儿直接扔掉就等于「刚说完又被抹掉」。 */
+        text: (err && err.text) || '', toolCalls: [], aborted: !!(err && err.code === 'abort'), error: err,
+      }),
+    });
+  });
+
+  return agentLoop.runTurn({
+    ask: ask,
+    system: proactiveSystem(info),
+    history: proactiveHistory(),
+    toolAllow: PROACTIVE_TOOLS,
+    maxSteps: PROACTIVE_MAX_STEPS,
+    timeoutMs: PROACTIVE_MODEL_TIMEOUT,
+    signal: ac.signal,
+    /* 故意不传 approve：白名单那两样都不需要审批。真要是以后有人加了要审批的工具
+     * 又漏进白名单，tools 那边是 fail closed —— 按拒绝处理，不会挂在那儿等一个
+     * 没人会点的框。 */
+    onEvent: (kind, p) => {
+      if (kind === 'tool:start') {
+        console.log('[proactive] 她自己动手了：' + p.name + ' ' + String(p.args || '').slice(0, 80));
+      } else if (kind === 'tool:done') {
+        console.log('[proactive] 这一步' + (p.ok ? '成了' : '没成') + '：' + p.name);
+      } else if (kind === 'tool:note') {
+        console.log('[proactive] ' + p.text);
+      }
+    },
+  }).then((out) => {
+    settle();
+    if (ctrl.cancelled || !out) return '';
+    /* 被时间掐断 / 被老大打断：半句话在主动轮里**比没有更糟** —— 她开口就是一句
+     * 没头没尾的东西，老大还得猜她想说什么。 */
+    if (out.aborted) return '';
+    /* ⚠ exhausted 时 runTurn 交出来的是那句「这事儿绕了好几圈还没办完，老大你再给
+     * 我说细点？」—— 那是别人问她、她答不上来时的兜底。主动轮要是发出去，就成了
+     * 一句没头没脑的抱怨。宁可这一轮不说，让台词池兜底。 */
+    if (out.exhausted) return '';
+    return String(out.text || '');
+  }).catch((e) => {
+    settle();
+    console.log('[proactive] 想词出错：' + ((e && e.message) || e));
+    return '';
+  });
+}
+
+/* -- 菜单：右键 / 托盘共用一份 ------------------------------------------- */
+function proactiveMenuItems() {
+  const on = cfg.proactive !== false;
+  const idleMin = Math.max(1, Math.round(Number(cfg.proactiveIdleMin) || 10));
+  const maxN = proactiveMaxN();
+  const idleOpts = [5, 10, 20, 45];
+  const maxOpts = [3, 6, 10, 20, 0];          // 0 = 不限
+  const maxLabel = (x) => (x > 0 ? x + ' 句' : '不限（说多少都行）');
+  const radio = (label, checked, click) => ({ label: label, type: 'radio', checked: checked, click: click });
+
+  const idleItems = idleOpts.map((m) => radio(m + ' 分钟没人理', idleMin === m, () => setProactiveIdle(m)));
+  if (idleOpts.indexOf(idleMin) < 0) idleItems.unshift(radio(idleMin + ' 分钟（配置文件里的）', true, () => {}));
+  const maxItems = maxOpts.map((x) => radio(maxLabel(x), maxN === x, () => setProactiveMax(x)));
+  if (maxOpts.indexOf(maxN) < 0) maxItems.unshift(radio(maxLabel(maxN) + '（配置文件里的）', true, () => {}));
+
+  return [
+    { type: 'separator' },
+    { label: '没事自己来说两句', type: 'checkbox', checked: on, click: (mi) => setProactiveOn(mi.checked) },
+    { label: '多闲才开口', enabled: on, submenu: idleItems },
+    { label: '一天最多说', enabled: on, submenu: maxItems },
+    {
+      label: '句子让她自己想',
+      type: 'checkbox',
+      enabled: on,
+      checked: cfg.proactiveModel !== false,
+      click: (mi) => { saveCfg({ proactiveModel: !!mi.checked }); refreshTray(); },
+    },
+    {
+      label: '说话前瞥一眼屏幕',
+      type: 'checkbox',
+      /* 句子走台词池时没地方用画面，所以跟着 proactiveModel 一起灰掉 */
+      enabled: on && cfg.proactiveModel !== false,
+      checked: cfg.proactiveLook === true,          // 默认关，别写成 !cfg.x
+      click: (mi) => setProactiveLook(!!mi.checked),
+    },
+    { label: '现在就说一句试试', enabled: on, click: () => proactiveTryNow() },
+    { label: '她现在为什么不说', click: () => proactiveWhy() },
+  ];
+}
+
+function setProactiveOn(v) {
+  const on = !!v;
+  saveCfg({ proactive: on });
+  if (!on) { proactiveStop(); proactiveCancel('总开关关了'); }
+  else noteUserActivity();                 // 从这一刻重新数
+  refreshTray();
+  console.log('[proactive] 主动搭话：' + (on ? '开' : '关'));
+  if (cfg.voice !== false) voiceSay(on ? '好，那我没事就来烦你两句。' : '好，那我不吵你了，有事叫我。');
+}
+
+/* 这个开关一按，她的屏幕就会被发到 DeepSeek 那边去认（不是本地识别）。
+   所以不能让它只在菜单里悄悄翻个面 —— 按下这一刻要说出来。 */
+function setProactiveLook(v) {
+  const on = !!v;
+  saveCfg({ proactiveLook: on });
+  refreshTray();
+  console.log('[proactive] 说话前看屏幕：' + (on ? '开（截图不落盘，图会发到上游识别）' : '关'));
+  if (cfg.voice !== false) {
+    voiceSay(on ? '那我开口前先瞥一眼你在干嘛。' : '好，我以后不看你屏幕了。');
+  }
+}
+
+function setProactiveIdle(min) {
+  const m = Math.max(1, Math.round(Number(min) || 10));
+  saveCfg({ proactiveIdleMin: m });
+  noteUserActivity();                      // 阈值改了，起点也重算
+  refreshTray();
+  console.log('[proactive] 静默阈值：' + m + ' 分钟');
+}
+
+function setProactiveMax(n) {
+  /* 0 是「不限」，所以不能用 || 默认值 —— 那也会把 0 顶成 10 */
+  const m = Math.max(0, Math.round(Number(n) || 0));
+  saveCfg({ proactiveMaxPerDay: m });
+  refreshTray();
+  console.log('[proactive] 一天最多说：' + (m > 0 ? m + ' 句' : '不限'));
+}
+
+/* 菜单里「现在就说一句试试」：不看静默、不看次数（他手点了就是想听），
+   但该走的闸照走 —— 正忙 / 审批挂着时还是不插嘴，控制台会说明原因。 */
+function proactiveTryNow() {
+  if (chatBusy) { saySend('say:state', { note: '她还在说上一句' }); return; }
+  proactiveMiss = 0;
+  proactiveDueAt = 0;
+  proactiveArm(1200);
+}
+
+/* 这套东西最难受的不是「她不说」，是「她不说而且不知道为什么」—— 那只能怀疑坏了。
+   所以把每道闸的当前值摊开给老大看，一次点开就知道卡在哪。 */
+const PROACTIVE_WHY = {
+  off: '主动搭话的总开关是关的',
+  busy: '这会儿不该插嘴（下面列了是谁挡着）',
+  quiet: '在静音时段里 —— 只动手，不动嘴',
+  limit: '今天的句数说满了，过了零点再说',
+  giveup: '连着好几次没人接 —— 她说好不问了，你主动找她说话才重新算',
+  too_soon: '静默还没够久，还没到点',
+  ok: '其实现在就能说',
+};
+
+const PROACTIVE_BUSY_WHY = {
+  chat: '她正在跟老大说话（或正在想词）',
+  approval: '审批正挂在气泡上（这时候开口会把审批顶掉）',
+  input: '输入条还开着',
+  voice: '上一句的语音还在响',
+  idlePlaying: '她正自己玩着（换装 / 动作演到一半）',
+  hidden: '她的窗口没显示出来',
+};
+
+/* 只说「开」没用：开了之后到底看没看成、看到什么、什么时候看的，
+   全在那条静默返回的路上。不摊开，老大就只能靠猜 —— 他确实猜过一次了。 */
+function proactiveLookLine() {
+  if (cfg.proactiveLook !== true) return '关';
+  if (cfg.proactiveModel === false) return '开着（但句子走台词池，用不上）';
+  const p = proactiveLastPeek;
+  if (!p) return '开；还没瞥过（她这之后还没主动开过口）';
+  const ago = proactive.agoText(p.at, Date.now());
+  if (!p.ok) return '开；上次没看成（' + ago + '）：' + p.why;
+  if (!p.seen) return '开；上次瞥了但没认出你在做什么（' + ago + '），那一句没提屏幕';
+  return '开；上次瞥了一眼（' + ago + '）看到：' + p.seen;
+}
+
+function proactiveWhyText() {
+  const now = Date.now();
+  const c = proactiveCtx(now);
+  const p = proactive.plan(c);
+  const min = (ms) => Math.round((Number(ms) || 0) / 60000);
+  const idleMin = Math.max(1, Number(cfg.proactiveIdleMin) || 10);
+  const busyOn = Object.keys(c.busy).filter((k) => c.busy[k]);
+  const idleSec = Math.round(systemIdleSec());
+  const lines = [];
+  lines.push(p.speak
+    ? '现在可以开口（' + p.kind + '）'
+    : '现在不会开口：' + (PROACTIVE_WHY[p.why] || p.why));
+  lines.push('');
+  lines.push('· 静默了 ' + min(c.now - c.lastUserAt) + ' 分钟；阈值 ' + idleMin + ' 分钟（实际 '
+    + Math.round(idleMin * 0.8) + '~' + Math.round(idleMin * 1.5) + ' 分钟之间随机）');
+  lines.push('· 最早开口时刻：' + (proactiveDueAt ? new Date(proactiveDueAt).toTimeString().slice(0, 5) : '未定')
+    + (proactiveDueAt > c.now ? '（还有 ' + min(proactiveDueAt - c.now) + ' 分钟）' : ''));
+  lines.push('· 今天说了 ' + c.todayCount + (c.maxPerDay > 0 ? ' / ' + c.maxPerDay + ' 句' : ' 句（不限）'));
+  lines.push('· 上一条没人接：' + c.missStreak + ' 次'
+    + (c.missStreak >= proactive.P.MISS_GIVEUP
+      ? '（连着 ' + proactive.P.MISS_GIVEUP + ' 次了：她现在不开口，等你主动找她说句话才重新开始）' : ''));
+  lines.push('· 静音时段：' + (Array.isArray(c.quiet) ? c.quiet.join(' ~ ') : '?') + ' 点');
+  lines.push('· 系统空闲 ' + idleSec + ' 秒'
+    + (idleSec >= 90 ? '（人不在键盘前，这几句不算没接）' : ''));
+  lines.push('· 说话前看屏幕：' + proactiveLookLine());
+  if (busyOn.length) {
+    lines.push('');
+    lines.push('正在挡着她的：');
+    for (const k of busyOn) lines.push('  - ' + (PROACTIVE_BUSY_WHY[k] || k));
+  }
+  return { speak: p.speak, why: p.why, lines: lines };
+}
+
+/* 菜单项：点开就把上面那份文本弹出来。真正的判断全在 proactiveWhyText 里，
+   所以 probe 能直接调它自检 —— 诊断自己坏了才是最尴尬的。 */
+function proactiveWhy() {
+  if (!win || win.isDestroyed()) return;
+  const r = proactiveWhyText();
+  dialog.showMessageBox(win, {
+    type: 'info',
+    title: '她现在为什么不说',
+    message: r.speak ? '可以开口' : '暂时不说',
+    detail: r.lines.join('\n'),
+    buttons: ['知道了'],
+    noLink: true,
+  }).catch(() => {});
+}
+
+/* --proactive-probe：主动搭话专项自检（不联网、不落盘、不出声）
+ * 判断那一半直接拿 proactive.plan 打八枪 —— 等真实时间要几个小时，压不动；
+ * 最后一枪真开一次口（走本地台词池），证明「气泡 → 打字机 → 收尾」这条真路是通的。
+ * 单测只能证明判断对不对，证明不了 bubbleDone 到底有没有落到屏幕上。 */
+async function runProactiveProbe() {
+  cfg.voice = false;
+  cfg.proactiveModel = false;          // 自检不联网、不花钱
+  console.log('[proactive-probe] 开始（不联网、不出声）');
+  const now = Date.now();
+  const base = {
+    enabled: true, now: now, lastUserAt: now - 20 * 60000, dueAt: now - 1, hour: 14,
+    todayCount: 0, maxPerDay: 10, missStreak: 0, quiet: proactive.P.QUIET,
+    greetedToday: false, rng: () => 0.5,
+  };
+  const cases = [
+    ['静默 20 分钟，什么都不挡', {}, true],
+    ['她正在跟老大说话', { busy: { chat: true } }],
+    ['审批挂在气泡上', { busy: { approval: true } }],
+    ['输入条正开着', { busy: { input: true } }],
+    ['凌晨三点', { hour: 3 }],
+    ['今天已经说满 10 句', { todayCount: 10 }],
+    ['连着三次没人接 → 真不说了（等你主动找她）', { missStreak: 3 }],
+    ['三次没接之后老大说了句话（重置）→ 又能说', { missStreak: 0 }, true],
+    ['上限设成不限（0）、已经说了 99 句 → 照说', { todayCount: 99, maxPerDay: 0 }, true],
+    ['上限 3 句、今天正好说了 3 句 → 还是挡住', { todayCount: 3, maxPerDay: 3 }],
+    ['还差 5 分钟才到点', { dueAt: now + 5 * 60000 }],
+  ];
+  let pass = 0;
+  for (let i = 0; i < cases.length; i++) {
+    const name = cases[i][0];
+    const p = proactive.plan(Object.assign({}, base, cases[i][1]));
+    const want = cases[i][2] === true;                       // 只有第一枪该开口
+    const good = p.speak === want;
+    if (good) pass++;
+    console.log('[proactive-probe] ' + (good ? 'pass ' : 'FAIL ') + (i + 1) + '. ' + name + ' → '
+      + (p.speak ? '开口（' + p.kind + '）' : '不说（' + p.why + '，' + Math.round(p.waitMs / 1000) + ' 秒后再看）'));
+  }
+  console.log('[proactive-probe] 判断 ' + pass + '/' + cases.length);
+
+  /* cfg.proactiveMaxPerDay 的读法单独验一遍：'' 和 0 必须分得清。
+     Number('') 也是 0 —— 手改成空串就悄悄变成「不限」，这种降级最难发现。 */
+  {
+    const saved = cfg.proactiveMaxPerDay;
+    const maxCases = [[undefined, 10], [null, 10], ['', 10], [0, 0], ['0', 0], [3, 3], [-2, 0], ['abc', 10], [2.6, 3]];
+    const wrong = maxCases.filter(([v, want]) => { cfg.proactiveMaxPerDay = v; return proactiveMaxN() !== want; });
+    cfg.proactiveMaxPerDay = saved;
+    const okMax = wrong.length === 0;
+    if (!okMax) pass = -1;
+    console.log('[proactive-probe] ' + (okMax ? 'pass ' : 'FAIL ')
+      + '· 一天上限的读法（空串 / 0 / 负数 / 写坏）：'
+      + (okMax ? '全对' : wrong.map(([v, w]) => JSON.stringify(v) + ' 该是 ' + w).join('、')));
+  }
+
+  /* 菜单里那个「不限」真的在不在。MENUCHECK 数的是顶层项，子菜单它看不见 ——
+     少了这一项，老大点开菜单只会以为自己看错了。顺带验「勾恰好一个」。 */
+  {
+    const menu = proactiveMenuItems();
+    const maxItem = menu.filter((m) => m.label === '一天最多说')[0];
+    const subs = (maxItem && Array.isArray(maxItem.submenu)) ? maxItem.submenu : [];
+    const labels = subs.map((m) => m.label);
+    const okMenu = labels.indexOf('不限（说多少都行）') >= 0
+      && subs.filter((m) => m.checked).length === 1;
+    if (!okMenu) pass = -1;
+    console.log('[proactive-probe] ' + (okMenu ? 'pass ' : 'FAIL ')
+      + '· 菜单「一天最多说」' + subs.length + ' 项：' + labels.join(' / '));
+  }
+
+  proactiveMiss = 0;
+  proactiveDueAt = 0;
+  proactiveLastUserAt = Date.now() - 20 * 60000;
+  proactiveToday = { day: proactive.dayKey(Date.now()), count: 0, greeted: '' };
+  console.log('[proactive-probe] ① 直接开口一次（本地台词池）…');
+  await proactiveSpeak('ambient');
+
+  /* ② 定时器那条路：模拟「老大刚有动静 → 静默到点 → 自己开口」。
+     这几根线接错了不会报错，只会表现为「她永远不主动说话」，
+     所以必须真让 setTimeout 跑一轮。 */
+  const ticksBefore = proactiveTicks;
+  const saidBefore = proactiveSaid.length;
+  proactiveMiss = 0;
+  proactiveToday.count = 0;
+  proactiveLastUserAt = Date.now() - 60 * 1000;
+  proactiveDueAt = 0;
+  console.log('[proactive-probe] ② 让定时器自己走一轮（1.5 秒后判定）…');
+  proactiveArm(1500);
+  await new Promise((r) => setTimeout(r, 6000));
+
+  const ticked = proactiveTicks - ticksBefore;
+  const spoke = proactiveSaid.length - saidBefore;
+  const okTimer = ticked >= 1 && spoke >= 1;
+  if (!okTimer) pass = -1;
+  console.log('[proactive-probe] ' + (okTimer ? 'pass ' : 'FAIL ')
+    + '9. 定时器那条路：判定跑了 ' + ticked + ' 次，开口 ' + spoke + ' 次');
+
+  /* ③ 拼一遍送给模型的 messages，只看形状（不联网、不花钱）。
+     这一步挡的是「忘给 system」「最后一句话不是【自主开口】」这类低级错 ——
+     它们不会报错，只会让她开口时一本正经地答非所问。 */
+  const msgs = proactiveMessages({ kind: 'long_silence', minutes: 20, lastUserLine: '这个 bug 明天再看', avoid: [] });
+  const sysLen = (msgs[0] && msgs[0].content || '').length;
+  const lastMsg = msgs[msgs.length - 1] || { content: '' };
+  const okMsgs = msgs[0] && msgs[0].role === 'system' && sysLen > 200
+    && lastMsg.role === 'user' && String(lastMsg.content).indexOf('【自主开口】') === 0
+    && msgs.every((m) => m && typeof m.content === 'string' && m.content);
+  /* 工具那一段：要**有**主动轮专用的那一小段，要**没有**完整的 toolProtocol。
+     前者缺了她不知道自己能搜（搜了也不会说、或者干脆不提）；后者混进来会把她
+     摆成「等着被提问」的姿势 —— 那 21 条讲的几乎全是回应式的规矩。
+     这两句以前只打印不断言，于是「不小心把整段工具规则拼进 system」谁也发现不了。 */
+  const sysTxt = String((msgs[0] && msgs[0].content) || '');
+  const hasHint = sysTxt.indexOf('这会儿你也能自己动手') >= 0;
+  const hasFullProtocol = sysTxt.indexOf('什么时候该用工具') >= 0;
+  const okToolHint = hasHint && !hasFullProtocol;
+  if (!okMsgs || !okToolHint) pass = -1;
+  console.log('[proactive-probe] ' + ((okMsgs && okToolHint) ? 'pass ' : 'FAIL ')
+    + '10. 送模型的消息形状：' + msgs.map((m) => m.role + '/' + m.content.length).join(' ')
+    + '｜主动轮那段工具说明' + (hasHint ? '在' : '**缺了**')
+    + '｜完整 toolProtocol ' + (hasFullProtocol ? '**混进来了（不该有）**' : '没混进来（对）'));
+
+  /* ④ 诊断那条路自己也得能跑：它要是坏了，老大连「为什么不说」都问不出来。
+     只验文本，不弹框（弹框会卡在这里等点确定）。 */
+  const why = proactiveWhyText();
+  const whyText = ((why && why.lines) || []).join('\n');
+  const okWhy = !!(why && typeof why.speak === 'boolean'
+    && whyText.indexOf('静默了') >= 0
+    && whyText.indexOf('系统空闲') >= 0
+    && whyText.indexOf('今天说了') >= 0);
+  if (!okWhy) pass = -1;
+  console.log('[proactive-probe] ' + (okWhy ? 'pass ' : 'FAIL ')
+    + '11. 诊断能出话：' + ((why && why.lines) ? why.lines[0] : 'null'));
+
+  /* ⑤ 瞥一眼屏幕（C 档）。开关关着时必须**一步都不走** ——
+     这条最要紧：接反了就是老大以为关着、她照样在截图。 */
+  /* ⚠️ 先把配置按成「关」再验：老大要是正开着这个功能，
+     这一枪就会假红 —— 探针不能依赖他当前的开关状态。 */
+  const lookBeforeOff = cfg.proactiveLook;
+  cfg.proactiveLook = false;
+  const peekOff = await proactivePeek();
+  cfg.proactiveLook = lookBeforeOff;
+  const okPeek = peekOff === '';
+  if (!okPeek) pass = -1;
+  console.log('[proactive-probe] ' + (okPeek ? 'pass ' : 'FAIL ')
+    + '12. 看屏幕关着时一步都不走（你当前的设置：' + (lookBeforeOff === true ? '开' : '关')
+    + '）→ 瞥了一眼拿到「' + peekOff + '」');
+
+  /* ⑥ 那句话真的接得上：带 screen 拼一次提示词，看措辞在不在（纯函数，不联网）。
+     少这一枪的话，screen 取到了却没塞进提示词，肉眼完全看不出来。 */
+  const pmSaw = proactiveMessages({
+    kind: 'long_silence', minutes: 20, lastUserLine: '这段跑不通', avoid: [], screen: '调试一个报错窗口',
+  });
+  const pmTxt = String((pmSaw[pmSaw.length - 1] || {}).content || '');
+  const okSaw = pmTxt.indexOf('调试一个报错窗口') >= 0 && pmTxt.indexOf('不许念') >= 0;
+  if (!okSaw) pass = -1;
+  console.log('[proactive-probe] ' + (okSaw ? 'pass ' : 'FAIL ')
+    + '13. 屏幕内容进了提示词：' + (pmTxt.indexOf('调试一个报错窗口') >= 0 ? '接上了' : '没接上'));
+
+  /* ⑦ 真把开关按开走一遍（假抓屏 + 假看图，不联网、不花钱）。
+     只验「关着不动」不够：开关打开后那条路要是断了，老大按下去毫无反应，
+     只会以为这功能没用 —— 这种坏法一句话都不会报。 */
+  const realGrab = screenGrab;
+  const realAsk = agentVision.ask;
+  const realKey = dsai.getApiKey;
+  const realLook = cfg.proactiveLook;
+  const realModel = cfg.proactiveModel;
+  let peekedOn = '';
+  try {
+    screenGrab = async () => ({ ok: true, png: Buffer.from([137, 80, 78, 71]), width: 1, height: 1 });
+    agentVision.ask = async () => ({ ok: true, text: '**他正在看一个报错窗口**' });
+    dsai.getApiKey = () => ({ key: 'probe-not-a-real-key' });
+    cfg.proactiveLook = true;
+    cfg.proactiveModel = true;
+    peekedOn = await proactivePeek();
+  } catch (e) {
+    peekedOn = '抛了：' + ((e && e.message) || e);
+  } finally {
+    screenGrab = realGrab;
+    agentVision.ask = realAsk;
+    dsai.getApiKey = realKey;
+    cfg.proactiveLook = realLook;
+    cfg.proactiveModel = realModel;
+  }
+  /* 顺带验了 cleanPeek 在这条真路上也接上了（假图里那对 ** 得被剥掉） */
+  const okPeekOn = peekedOn === '他正在看一个报错窗口';
+  if (!okPeekOn) pass = -1;
+  console.log('[proactive-probe] ' + (okPeekOn ? 'pass ' : 'FAIL ')
+    + '14. 开关打开真能拿到画面：' + JSON.stringify(peekedOn));
+
+  /* ⑧ 时间感：昨天的事不能当成「刚说的」。
+     这条坏起来最隐蔽 —— 她不报错、也不重复，只是把昨天的原话当话头接上，
+     听起来就是「今天突然扯昨天」。两个来源分开验：
+       原文是主因（history 无条件喂）  → 15、16 枪
+       提示词是次因（模型没时间轴）    → 17 枪 */
+  const realHistory = history;
+  const tNow = Date.now();
+  const YDAY = tNow - 26 * 3600 * 1000;
+  try {
+    /* 15. 只有昨天的话 → 原文不许递过去，只给「昨天」 */
+    history = [
+      { role: 'user', content: '那个 bug 明天再看', at: YDAY },
+      { role: 'assistant', content: '好，先睡吧', at: YDAY + 40000 },
+    ];
+    const infoOld = proactiveTalkInfo('ambient', tNow);
+    const okT1 = infoOld.lastUserLine === '' && infoOld.lastTalkAgo === '昨天';
+    if (!okT1) pass = -1;
+    console.log('[proactive-probe] ' + (okT1 ? 'pass ' : 'FAIL ')
+      + '15. 昨晚那句不算话头：lastUserLine=' + JSON.stringify(infoOld.lastUserLine)
+      + '，时间只给「' + infoOld.lastTalkAgo + '」');
+
+    /* 16. 刚说的 → 原文照给（别为了防旧账，把正常的接话也掐了） */
+    history = [{ role: 'user', content: '这段跑不通', at: tNow - 3 * 60000 }];
+    const infoNew = proactiveTalkInfo('ambient', tNow);
+    const okT2 = infoNew.lastUserLine === '这段跑不通' && infoNew.lastTalkAgo === '3 分钟前';
+    if (!okT2) pass = -1;
+    console.log('[proactive-probe] ' + (okT2 ? 'pass ' : 'FAIL ')
+      + '16. 三分钟前那句照给：lastUserLine=' + JSON.stringify(infoNew.lastUserLine)
+      + '，时间「' + infoNew.lastTalkAgo + '」');
+
+    /* 17. 拼出来的 messages 到底带了什么：昨天的原文一条都不许进，
+       而且提示词里必须明写「不是刚才」+ 禁掉「刚才」这个说法。 */
+    history = [
+      { role: 'user', content: '那个 bug 明天再看', at: YDAY },
+      { role: 'assistant', content: '好，先睡吧', at: YDAY + 40000 },
+    ];
+    const msgsOld = proactiveMessages(proactiveTalkInfo('ambient', tNow));
+    const body = msgsOld.map((m) => m.content).join('\n');
+    const hasOld = body.indexOf('明天再看') >= 0 || body.indexOf('先睡吧') >= 0;
+    const saidAgo = body.indexOf('不是刚才') >= 0;
+    const ban = body.indexOf('不许用「刚才」') >= 0 || body.indexOf('不许用「刚才」「你刚说的」') >= 0;
+    const okT3 = !hasOld && saidAgo && ban;
+    if (!okT3) pass = -1;
+    console.log('[proactive-probe] ' + (okT3 ? 'pass ' : 'FAIL ')
+      + '17. 昨天的原文进没进提示词：' + (hasOld ? '进了（不对）' : '一条没进')
+      + '｜明写「不是刚才」：' + (saidAgo ? '有' : '没有')
+      + '｜禁掉「刚才」这个说法：' + (ban ? '有' : '没有'));
+
+    /* 18. 反过来的那一半：今天聊过的照常进上下文，别把正常对话一起切了 */
+    history = [
+      { role: 'user', content: '那个 bug 明天再看', at: YDAY },
+      { role: 'user', content: '今天这个接口又挂了', at: tNow - 4 * 60000 },
+    ];
+    const msgsMix = proactiveMessages(proactiveTalkInfo('ambient', tNow));
+    const bodyMix = msgsMix.map((m) => m.content).join('\n');
+    const okT4 = bodyMix.indexOf('今天这个接口又挂了') >= 0 && bodyMix.indexOf('明天再看') < 0;
+    if (!okT4) pass = -1;
+    console.log('[proactive-probe] ' + (okT4 ? 'pass ' : 'FAIL ')
+      + '18. 昨天的进不来、今天的进得来：' + (okT4 ? '对' : '不对'));
+  } finally {
+    history = realHistory;
+  }
+
+  /* ⑨ 诊断行得留得下痕迹：老大「感觉她没看屏幕」时，能查的只有这一行。
+     第 14 枪刚用假图跑过一次，proactiveLastPeek 里应该正好有那句。
+     只验 ok 不够 —— 看到的那句话也在，才分得清「没看」和「看了没提」。 */
+  const lookBefore = cfg.proactiveLook;
+  const modelBefore = cfg.proactiveModel;   // 1984 行那次把它按成 false 了，这里得临时打开
+  cfg.proactiveLook = true;
+  cfg.proactiveModel = true;
+  const lookLine = proactiveLookLine();
+  cfg.proactiveLook = lookBefore;
+  cfg.proactiveModel = modelBefore;
+  const okLookLine = lookLine.indexOf('他正在看一个报错窗口') >= 0;
+  if (!okLookLine) pass = -1;
+  console.log('[proactive-probe] ' + (okLookLine ? 'pass ' : 'FAIL ')
+    + '19. 诊断行留得下上次瞥到的内容：' + JSON.stringify(lookLine));
+
+  const allOk = pass === cases.length;
+  setTimeout(() => {
+    console.log('[proactive-probe] 跑完' + (allOk ? '（全 pass）' : '（有 FAIL）') + '，退出');
+    app.exit(allOk ? 0 : 1);
+  }, 5000);
 }
 
 /* 她一次工具调用最多能写多长。
@@ -1484,7 +2467,7 @@ function tryAnswerApprove(text) {
  * 「发出去 → 输入条立刻收起 → 答案在头顶气泡里慢慢冒」。如果这里 await 整轮，
  * 带工具的对话要等十秒输入条才收，那是行为退化。所以它被 fire-and-forget 掉。 */
 async function agentTurn(o) {
-  const { ctrl, key, activeNow, toChat } = o;
+  const { ctrl, key, activeNow, toChat, answering } = o;
   approveTrust = new Set();   // 新的一轮 = 重新开始问
   const sayNote = (s) => saySend('say:state', { busy: true, note: s });
 
@@ -1558,7 +2541,24 @@ async function agentTurn(o) {
           ? '\n\n（人格刚切换过：从现在起严格按上面这套设定说话，别延续之前的语气。）'
           : '';
         personaSwitched = false;
-        return base + sw + (mem ? mem.promptBlock() : '');
+        /* 她主动开口问的那句，如果老大这就回了 —— 点明一句。
+           不点的话，history 里两边的话挨在一起，她很容易把自己刚才说的
+           当成「老大说的」顺着接下去。 */
+        const pp = answering
+          ? '\n\n（刚才那句「' + String(answering).slice(0, 40) + '」是**你自己**先开口问的，老大这句是在回你。）'
+          : '';
+        /* 「你看这张图」但这句里压根没有图 —— 补一句**事实**：他这块屏幕你能直接截到。
+           光靠 toolProtocol 里那条「他说的图八成就在屏幕上」说服不了她：实测（2026-11）
+           两句都止步于反问「图在哪儿 / 要不要我截屏」，一个工具都没调 —— 反问回去这一轮就断了。
+           这句只在匹配到图/截图/屏幕这类说法时才返回，平时是空串，见 deepseek.js 的 seeHint()。 */
+        const seeNow = dsai.seeHint((() => {
+          for (let i = history.length - 1; i >= 0; i--) {
+            const h = history[i];
+            if (h && h.role === 'user' && typeof h.content === 'string') return h.content;
+          }
+          return '';
+        })());
+        return base + sw + (mem ? mem.promptBlock() : '') + pp + seeNow;
       })(),
       history: history,
       approve: askApprove,
@@ -1669,7 +2669,12 @@ async function doChatSend(text) {
   const k = dsai.getApiKey();
   if (!k.key) return { ok: false, reason: 'nokey' };
 
-  touchActivity();                          // 老大开口了：收起她手里自己玩的东西，重新计时
+  /* 她可能正自己凑过来想词：老大开口优先，立刻把她那一轮收回（不占 chatBusy 就是为了这一刻） */
+  proactiveCancel('老大开口了');
+  /* 她刚才主动问的那句，老大现在就是在回它 —— 先记下来：touchActivity(true) 会把 pending 清掉 */
+  const answering = (proactivePending && Date.now() - proactivePending.at <= PROACTIVE_PENDING_WINDOW)
+    ? String(proactivePending.text) : '';
+  touchActivity(true);                      // 老大开口了：收起她手里自己玩的东西，重新计时
   voiceSilence();                           // 上一句还没念完就别念了，别两个人对着说
   chatBusy = true;
   /* 后台还在摘要就掐掉：把这一轮的带宽和"当前请求"让给聊天。
@@ -1694,7 +2699,7 @@ async function doChatSend(text) {
   chatAbort = ctrl;
 
   /* 不 await：老大发出这句话就该立刻收起输入条，答案在气泡里慢慢冒 */
-  agentTurn({ ctrl, key: k.key, activeNow, toChat }).catch((e) => {
+  agentTurn({ ctrl, key: k.key, activeNow, toChat, answering }).catch((e) => {
     /* 这里兜的是"循环自己崩了"（模型报错那条走 out.error，不经过这儿）。
        不兜的话 chatBusy 会永远卡在 true，她就再也不理人了。 */
     console.error('[agent] 循环崩了', e);
@@ -2088,6 +3093,7 @@ function menuTemplate() {
     { label: '鼠标穿透（锁定）', type: 'checkbox', checked: !!cfg.clickThrough, click: (mi) => setClickThrough(mi.checked) },
     { label: '始终置顶', type: 'checkbox', checked: !!cfg.alwaysOnTop, click: (mi) => setPin(mi.checked) },
     ...voiceMenuItems(),
+    ...proactiveMenuItems(),
     personaMenuItem(),
     {
       label: '大小',
@@ -2105,7 +3111,7 @@ function menuTemplate() {
 
 function showContextMenu(x, y) {
   if (!win) return;
-  touchActivity();
+  touchActivity(true);
   Menu.buildFromTemplate(menuTemplate()).popup({
     window: win,
     x: Number.isFinite(x) ? x : 24,
@@ -2130,6 +3136,7 @@ function refreshTray() {
     { label: '鼠标穿透（锁定）', type: 'checkbox', checked: !!cfg.clickThrough, click: (mi) => setClickThrough(mi.checked) },
     { label: '始终置顶', type: 'checkbox', checked: !!cfg.alwaysOnTop, click: (mi) => setPin(mi.checked) },
     ...voiceMenuItems(),
+    ...proactiveMenuItems(),
     personaMenuItem(),
     { label: '大小', submenu: [380, 520, 720, 900].map((w) => ({ label: w + ' px', click: () => setWidth(w) })) },
     { type: 'separator' },
@@ -2237,7 +3244,7 @@ function stopDragTimer() {
 
 ipcMain.handle('desktop:drag-start', () => {
   if (!win || win.isDestroyed()) return null;
-  touchActivity();
+  touchActivity(true);
   stopDragTimer();
   dragBase = win.getPosition();
   dragOrigin = { x: 0, y: 0 };
@@ -2288,7 +3295,7 @@ ipcMain.handle('desktop:drag-start', () => {
 ipcMain.on('desktop:drag-move', () => {});
 
 ipcMain.handle('desktop:drag-end', () => {
-  touchActivity();
+  touchActivity(true);
   stopDragTimer();
   const moved = dragMoved;
   dragBase = null;
@@ -2427,7 +3434,7 @@ ipcMain.on('bubble:eos', (_e, len) => {
 });
 
 /* ---------------------------------------------------- 脚边输入条 IPC */
-ipcMain.on('desktop:say-open', () => { touchActivity(); sayToggle(); });
+ipcMain.on('desktop:say-open', () => { touchActivity(true); sayToggle(); });
 ipcMain.on('say:close', () => sayHide());
 
 ipcMain.handle('say:submit', async (_e, text) => {
@@ -2445,7 +3452,7 @@ ipcMain.handle('say:submit', async (_e, text) => {
 
 /* --------------------------------------------------------------- 启动 */
 // 自检模式跳过单实例锁，否则你开着桌面版时就测不了
-  const hasLock = (SMOKE || DIAG || PROBE || MOOD_PROBE || IDLE_PROBE || MOTION_PROBE || POSE_PROBE) ? true : app.requestSingleInstanceLock();
+  const hasLock = (SMOKE || DIAG || PROBE || MOOD_PROBE || IDLE_PROBE || MOTION_PROBE || POSE_PROBE || PROACTIVE_PROBE) ? true : app.requestSingleInstanceLock();
 if (!hasLock) {
   app.exit(0);
 } else {
@@ -2461,9 +3468,13 @@ if (!hasLock) {
      * 路径和 config.json 同一个 userData，老大要手动看/删也方便。 */
     mem = agentMemory.createMemory({ dir: path.join(app.getPath('userData'), 'memory') });
     const memIn = mem.load();
+    /* 把记忆体交给工具层 —— 她要能在对话里**自己**记东西（remember 工具）。
+       放这儿而不是顶部 require 的时候，是因为记忆实例得等 userData 目录可用。 */
+    agentTools.setMemoryBackend(mem);
     if (memIn.corrupt) console.log('[memory] 上次的记忆文件是坏的（已改名留证 *.bad-*），当新记忆启动 → ' + mem.file);
     else if (memIn.fresh) console.log('[memory] 第一次运行，还没有记忆（聊完第一句就会建）→ ' + mem.file);
-    else console.log('[memory] 读回：要点 ' + memIn.points + ' 条 / 原文 ' + memIn.recent + ' 条 → ' + mem.file);
+    else console.log('[memory] 读回：要点 ' + memIn.points + ' 条 / 老大交代的 '
+      + memIn.pins + ' 条 / 原文 ' + memIn.recent + ' 条 → ' + mem.file);
     /* 把上次最后几轮原文还原成对话历史，其余靠 promptBlock 里的要点顶上 */
     history = mem.recentSnapshot();
 
@@ -2500,7 +3511,10 @@ if (!hasLock) {
      *
      * 看图走 agent/vision.js，模型写死 deepseek-flash —— 实测 v4-pro 收到的
      * 是 "Unsupported Image"，问颜色答「无法确定」。老大选了 v4-pro 也得走 flash。 */
-    agentTools.setShotBackend(agentShot.createShot({
+    /* 抓屏函数先单独拎出来：主动搭话的「瞥一眼屏幕」（C 档）要复用它，
+       但那条**不落盘**（见 proactivePeek）。screenshot 工具那条存盘是因为
+       图是老大让它截的；她自作主张看的那一眼，不该在磁盘上留文件。 */
+    const shotOpts = {
       dir: path.join(app.getPath('userData'), 'shots'),
       grab: async ({ index, maxWidth }) => {
         const displays = screen.getAllDisplays();
@@ -2533,7 +3547,9 @@ if (!hasLock) {
           display: i + 1,
         };
       },
-    }));
+    };
+    screenGrab = shotOpts.grab;
+    agentTools.setShotBackend(agentShot.createShot(shotOpts));
 
     agentTools.setVisionBackend(async ({ filePath, question }) => {
       const k = dsai.getApiKey();
@@ -2574,8 +3590,16 @@ if (!hasLock) {
       console.log('[mcp] web_search 已改用 MCP 的 search 作后端');
     }).catch((e) => console.log('[mcp] 启动失败（不影响其它功能）：' + String((e && e.message) || e)));
 
-    if (!fs.existsSync(WEB_ROOT)) {
-      dialog.showErrorBox('找不到渲染层', '缺少目录：\n' + WEB_ROOT + '\n\n请保持「鼠控版网页」与本程序在同一个父目录下。');
+    if (!fs.existsSync(path.join(WEB_ROOT, 'index.html'))) {
+      dialog.showErrorBox('找不到渲染层', [
+        '渲染层目录里没有 index.html：',
+        '  ' + WEB_ROOT,
+        '',
+        '渲染层（含 Live2D 模型 model/c_0120）不随仓库分发，需要自己放到：',
+        '  源码直跑 → ' + path.join(__dirname, '鼠控版网页'),
+        '  打包后的 exe → 安装目录 resources 下的 鼠控版网页',
+        '素材授权见 README 第七节（CC BY-NC-SA 4.0，禁止出售）。',
+      ].join(String.fromCharCode(10)));
       app.exit(1);
       return;
     }
@@ -2595,15 +3619,16 @@ if (!hasLock) {
     createWindow();
     createBubbleWin();                      // 先建好藏着：第一次说话才不会丢开头几个字
     createSayWin();                         // 输入条也预建：唤出时不卡那一帧
-    touchActivity();                        // 开始数「多久没人理」：1 分钟后她自己找事做
-    if (!SMOKE && !DIAG && !PROBE && !MOOD_PROBE && !IDLE_PROBE && !MOTION_PROBE && !POSE_PROBE) buildTray();
-    if (!SMOKE && !DIAG && !PROBE && !MOOD_PROBE && !MOTION_PROBE && !POSE_PROBE) registerSayHotkey();
+    touchActivity(true);                    // 开始数「多久没人理」；顺手给主动搭话定个起点
+    if (!SMOKE && !DIAG && !PROBE && !MOOD_PROBE && !IDLE_PROBE && !MOTION_PROBE && !POSE_PROBE && !PROACTIVE_PROBE) buildTray();
+    if (!SMOKE && !DIAG && !PROBE && !MOOD_PROBE && !MOTION_PROBE && !POSE_PROBE && !PROACTIVE_PROBE) registerSayHotkey();
     if (SMOKE) runSmoke();
     if (DIAG) runDiag();
     if (PROBE) runBubbleProbe();
     if (MOOD_PROBE) runMoodProbe();
     if (MOTION_PROBE) runMotionProbe();
     if (POSE_PROBE) runPoseProbe();
+    if (PROACTIVE_PROBE) runProactiveProbe();
   }).catch((e) => {
     /* 启动过程抛错时必须退：否则窗口没建起来、进程却还活着，
        还攥着单实例锁 —— 之后每次启动都静默 exit(0)，看起来就是「双击没反应」。
@@ -2614,7 +3639,7 @@ if (!hasLock) {
     app.exit(1);
   });
 
-  app.on('window-all-closed', () => { if (!SMOKE && !DIAG && !PROBE && !MOOD_PROBE && !MOTION_PROBE && !POSE_PROBE) return; app.exit(0); });
+  app.on('window-all-closed', () => { if (!SMOKE && !DIAG && !PROBE && !MOOD_PROBE && !MOTION_PROBE && !POSE_PROBE && !PROACTIVE_PROBE) return; app.exit(0); });
 }
 
 /* --mood-probe：表情散场专项自检（不联网、不落盘）

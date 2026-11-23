@@ -9,6 +9,7 @@
     "start": "node launch.js",
     "smoke": "node launch.js --smoke",
     "idle-probe": "node launch.js --idle-probe",
+    "proactive-probe": "node launch.js --proactive-probe",
     "motion-probe": "node launch.js --motion-probe",
     "pose-probe": "node launch.js --pose-probe",
     "approve-probe": "node launch.js --approve-probe",
@@ -18,8 +19,9 @@
     "voice-breeze": "node breeze-check.js",
     "voice-breeze-e2e": "node test/run-electron.js test/e2e-breeze-stream.js",
     "agent-probe": "node agent/probe.js",
+    "peek-doctor": "node test/run-electron.js test/peek-doctor.js",
     "agent-live": "node launch.js --agent-live",
-    "test": "node test/persona.test.js && node test/idle.test.js && node test/mood-splitter.test.js && node test/tag-fallback.test.js && node test/mood-state.test.js && node test/catalog.test.js && node test/agent.test.js && node test/guard-bound.test.js && node test/bubble-gate.test.js && node test/action-line.test.js && node test/act-timing.test.js && node test/approve-reply.test.js && node test/free-mode.test.js && node test/delete-e2e.js && node test/vision.test.js && node test/shot.test.js && node test/voice.test.js && node test/voice-volcano.test.js && node test/voice-breeze.test.js && node test/voice-breeze-stream.test.js && node test/cfg-save.test.js && node clone-voice.js --self-test && node agent/memory.test.js",
+    "test": "node test/persona.test.js && node test/idle.test.js && node test/proactive.test.js && node test/proactive-look.test.js && node test/proactive-time.test.js && node test/mood-splitter.test.js && node test/tag-fallback.test.js && node test/mood-state.test.js && node test/catalog.test.js && node test/agent.test.js && node test/promise-nudge.test.js && node test/see-intent.test.js && node test/guard-bound.test.js && node test/bubble-gate.test.js && node test/action-line.test.js && node test/act-timing.test.js && node test/approve-reply.test.js && node test/free-mode.test.js && node test/delete-e2e.js && node test/vision.test.js && node test/shot.test.js && node test/voice.test.js && node test/voice-volcano.test.js && node test/voice-breeze.test.js && node test/voice-breeze-stream.test.js && node test/cfg-save.test.js && node clone-voice.js --self-test && node test/remember-tool.test.js && node test/history-window.test.js && node agent/memory.test.js",
     "dist": "electron-builder --win",
     "dist:dir": "electron-builder --win dir",
     "dist:nsis": "electron-builder --win nsis",
@@ -52,6 +54,7 @@
       "deepseek.js",
       "voice.js",
       "idle.js",
+      "proactive.js",
       "catalog.js",
       "cfg-save.js",
       "mood-state.js",
@@ -66,8 +69,12 @@
     ],
     "extraResources": [
       {
-        "from": "../鼠控版网页",
-        "to": "鼠控版网页"
+        "from": "鼠控版网页",
+        "to": "鼠控版网页",
+        "filter": [
+          "**/*",
+          "!放这里.txt"
+        ]
       }
     ],
     "win": {

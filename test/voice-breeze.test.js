@@ -44,7 +44,11 @@ eq(voice.defaultVoiceOf('breeze'), 'voc_8yud7hz7c9q2', 'defaultVoiceOf: 就是�
 ok(voice.BREEZE_VOICES.every((v) => v.name && v.label), 'Breeze 音色每项都有 name + label');
 ok(voice.BREEZE_VOICES.every((v) => /^voc_/.test(v.name)), 'Breeze 音色都是 voc_ 开头');
 
-eq(voice.PROVIDERS.length, 3, 'PROVIDERS: 现在是三家');
+/* 原来是 eq(PROVIDERS.length, 3)：加了小米 MiMo 之后这条一直是红的。
+   数「几家」本来就写不住，改成认「老的几家都还在」—— 那样再加一家不会再红一次。 */
+ok(voice.PROVIDERS.length >= 3, 'PROVIDERS: 至少三家，实际 ' + voice.PROVIDERS.length);
+ok(['edge', 'volcano', 'breeze'].every((x) => voice.PROVIDERS.indexOf(x) >= 0),
+  'PROVIDERS: edge / volcano / breeze 都还在');
 ok(voice.PROVIDERS.indexOf('breeze') >= 0, 'PROVIDERS: 里面有 breeze');
 
 /* ---------------------------- belongsTo 三分 ---------------------------- */

@@ -66,6 +66,12 @@ const VOLCANO_VOICES = [
   { name: 'zh_female_gaolengyujie_uranus_bigtts', label: '高冷御姐' },
   { name: 'zh_female_xiaohe_uranus_bigtts', label: '小何 · 女声' },
   { name: 'zh_male_yangguangqingnian_uranus_bigtts', label: '阳光青年 · 男声' },
+  /* 老大自己复刻出来的音色，单独占一个槽位而不是只在菜单里临场露一下脸 ——
+     否则一旦切到上面任何一个官方音色，它就再也选不回来了，只能手改 config.json。
+     注意它和官方音色走的是**两套资源**：复刻音色配 seed-icl-2.0，官方配 seed-tts-2.0，
+     配错服务端一律回 55000000「音色不匹配」。自动对齐在 main.js 的 volcanoResourceOf。
+     以后再复刻新声音，把下面的 name 换成新的 S_xxx 即可。 */
+  { name: 'S_l80ebQ7m2', label: '🐳 我的复刻音色（老大自己练的）' },
 ];
 
 /* BreezeBlue（breezeblue.ai）的音色 —— 走它自己的开发者接口，不是火山也不是 Edge。

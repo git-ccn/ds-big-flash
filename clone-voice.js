@@ -108,41 +108,94 @@ function pickAudio(file) {
 }
 
 /* ---------------------------------------------------------------- 请求体
- * 两种模式，别混：
- *   让服务端分配 ID      → speaker_id 传空串
- *   后付费自定义代号      → speaker_id 传固定值 "custom_speaker_id"，真名写 custom_speaker_id
+ * 两种计费模式，字段填法完全不同：
+ *   后付费（没买槽位）→ speaker_id 固定字符串 "custom_speaker_id"
+ *                        custom_speaker_id 自己起名，规则 custom_zh_xxx
+ *   预付费（买了槽位）→ speaker_id 直接填控制台拿到的 S_xxxxxxx，不带 custom_speaker_id
+ *
+ * ⚠️ speaker_id 传空串会 55000000（resource ID is mismatched with speaker related
+ *    resource）—— 服务端拿空值去匹配预付费资源，对不上。踩过。
  * 官方示例里 demo_text 是塞进 extra_params 的，不是顶层。 */
 
 function buildBody(audio, opts) {
   const o = opts || {};
   const demoText = String(o.demoText == null ? DEFAULT_DEMO_TEXT : o.demoText).trim();
   const lang = Number(o.language);
+  const given = String(o.name == null ? '' : o.name).trim();
+
   const body = {
-    speaker_id: o.name ? 'custom_speaker_id' : '',
     audio: { data: audio.data, format: audio.format },
     language: Number.isFinite(lang) && lang >= 0 ? lang : DEFAULT_LANGUAGE,
     extra_params: {},
   };
-  if (o.name) body.custom_speaker_id = String(o.name).trim();
+
+  if (/^S_/.test(given)) {
+    /* 预付费：直接用控制台发下来的音色 ID */
+    body.speaker_id = given;
+  } else {
+    /* 后付费：没给代号就按文件名自动起一个，别留空 */
+    let name = given;
+    if (!name) {
+      const p = String((audio && audio.path) || 'voice');
+      const stem = path.basename(p, path.extname(p));
+      const clean = stem.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 24) || 'voice';
+      name = 'custom_zh_' + clean;
+    }
+    body.speaker_id = 'custom_speaker_id';
+    body.custom_speaker_id = name;
+  }
+
   if (demoText) body.extra_params.demo_text = demoText;
   return body;
 }
 
-async function postClone(endpoint, apiKey, body, timeoutMs) {
-  const r = await fetch(endpoint || DEFAULT_ENDPOINT, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Api-Key': apiKey,
-      'X-Api-Request-Id': crypto.randomUUID(),   // 每个请求一个新 uuid，方便对方查日志
-    },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeoutMs || TRAIN_TIMEOUT),
+/* ---------------------------------------------------------- http 小工具
+ * Node 16 没有全局 fetch（18 才有），而语音接口对 chunked 编码不友好 ——
+ * 所以手动带上 Content-Length，一次把 body 写完。http/https 都认，
+ * 自检里的本地假服务端走 http，真接口走 https。 */
+function httpOnce(urlStr, opts) {
+  const o = opts || {};
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(urlStr); } catch (e) { return reject(new Error("地址不合法：" + urlStr)); }
+    const lib = u.protocol === "http:" ? require("http") : require("https");
+    const req = lib.request(u, { method: o.method || "GET", headers: o.headers || {} }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, buffer: Buffer.concat(chunks) }));
+      res.on("error", reject);
+    });
+    req.setTimeout(o.timeout || 30000, () => {
+      req.destroy();
+      const e = new Error("请求超时（" + (o.timeout || 30000) + "ms）");
+      e.name = "TimeoutError";
+      reject(e);
+    });
+    req.on("error", reject);
+    if (o.body) req.write(o.body);
+    req.end();
   });
-  const text = await r.text();
+}
+
+async function postClone(endpoint, apiKey, body, timeoutMs) {
+  const payload = JSON.stringify(body);
+  const r = await httpOnce(endpoint || DEFAULT_ENDPOINT, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Content-Length": Buffer.byteLength(payload),
+      "X-Api-Key": apiKey,
+      "X-Api-Request-Id": crypto.randomUUID(),   // 每个请求一个新 uuid，方便对方查日志
+      // 官方《声音复刻API-V3》新版控制台只要 Content-Type / X-Api-Key / X-Api-Request-Id
+      // 三个头。多发的 Resource-Id 会被当成资源声明，反而招来 55000000。别加。
+    },
+    body: payload,
+    timeout: timeoutMs || TRAIN_TIMEOUT,
+  });
+  const text = r.buffer.toString("utf8");
   let json = null;
   try { json = JSON.parse(text); } catch (e) { /* 不是 json 就留着原文 */ }
-  return { status: r.status, logid: r.headers.get('X-Tt-Logid') || '', json, text };
+  return { status: r.status, logid: String(r.headers["x-tt-logid"] || ""), json, text };
 }
 
 /* 试听地址藏在 speaker_status 数组里，按 model_type 可能有多条（1.0 / 2.0 各一份）。 */
@@ -154,12 +207,12 @@ function pickDemo(json) {
 
 /* 试听链接一小时就过期，而且不带扩展名 —— 后缀按 content-type 补，双击才放得出来。 */
 async function downloadDemo(url, dir) {
-  const r = await fetch(url, { signal: AbortSignal.timeout(DEMO_TIMEOUT) });
-  if (!r.ok) throw new Error('下载试听音频失败：HTTP ' + r.status);
-  const ct = String(r.headers.get('content-type') || '').toLowerCase();
-  const ext = /wav/.test(ct) ? 'wav' : /ogg/.test(ct) ? 'ogg' : /aac/.test(ct) ? 'aac' : 'mp3';
-  const buf = Buffer.from(await r.arrayBuffer());
-  const out = path.join(dir || __dirname, 'clone-demo.' + ext);
+  const r = await httpOnce(url, { timeout: DEMO_TIMEOUT });
+  if (r.status < 200 || r.status >= 300) throw new Error("下载试听音频失败：HTTP " + r.status);
+  const ct = String(r.headers["content-type"] || "").toLowerCase();
+  const ext = /wav/.test(ct) ? "wav" : /ogg/.test(ct) ? "ogg" : /aac/.test(ct) ? "aac" : "mp3";
+  const buf = r.buffer;
+  const out = path.join(dir || __dirname, "clone-demo." + ext);
   fs.writeFileSync(out, buf);
   return { path: out, bytes: buf.length };
 }
@@ -168,18 +221,30 @@ async function downloadDemo(url, dir) {
  * 服务端的 message 是英文，而且 401 在这里的含义很容易被误解成「key 填错了」——
  * 实际上合成能用、复刻不能用是常态（两个服务分开授权）。 */
 
-function explain(status, json, text) {
+function explain(status, json, text, keyUsed) {
   const code = Number(json && json.code);
   const msg = String((json && json.message) || text || '').slice(0, 300);
 
   if (code === 45000010 || code === 45000001 || /invalid x-api-key/i.test(msg)) {
-    return [
-      '这把 key 在「声音复刻」上没有权限 —— 和合成不是一回事。',
+    const looksArk = /^ark-/i.test(String(keyUsed || ''));
+    const head = ['这把 key 在「声音复刻」上没有权限 —— 和合成不是一回事。'];
+    if (looksArk) {
+      return head.concat([
+        '你手里这把是 ark- 开头的**方舟** key：它能合成（走方舟 Agent Plan 通道，实测通过），',
+        '但声音复刻只有**豆包语音控制台**签的 key 才调得动 —— 两边不通用。四步：',
+        '  1) 打开 https://console.volcengine.com/speech/app ，左侧「API Key 管理」签一把新 key',
+        '  2) 同页「开通管理」确认已开通「语音合成大模型」',
+        '  3) 声音复刻要单独买「音色槽位」（付费项，价格看控制台，我没法替你确认）',
+        '  4) 新 key 填进 config.json 的 volcanoCloneKey —— 合成继续用原本那把 ark-，互不影响',
+        '  填好后重跑：node clone-voice.js --audio=你的录音.mp3',
+      ]);
+    }
+    return head.concat([
       '同一把 key 合成能用、调复刻接口就是 401 Invalid X-Api-Key，这是实测过的。',
-      '去开通：控制台 → 语音技术 → 声音复刻，开通服务并确认这个 API Key 有复刻权限，',
-      '开完再跑一次同一条命令。入口：https://console.volcengine.com/speech/new',
-      '（真不想开通，右键菜单「音色」里挑一个现成的也行，零成本。）',
-    ];
+      '去 https://console.volcengine.com/speech/app 开通服务、确认这把 key 有复刻权限，',
+      '声音复刻还要单独买音色槽位。开完再跑同一条命令。',
+      '（不想花钱，右键菜单「音色」里挑一个现成的也行，零成本。）',
+    ]);
   }
   if (code === 45001109 || /WER|wererror/i.test(msg)) {
     return [
@@ -190,9 +255,11 @@ function explain(status, json, text) {
   }
   if (code === 55000000) {
     return [
-      '资源 ID 和音色不匹配。合成阶段才会遇到这个 ——',
-      '复刻出来的音色走 v3 合成接口，如果报这个，把 config.json 里的',
-      'volcanoResourceId 换成另一个试试。',
+      '资源 ID 和音色对不上（resource ID is mismatched with speaker related resource）。',
+      '按官方文档，最可能是 speaker_id 填错：',
+      '  · 后付费 → speaker_id 固定写 "custom_speaker_id"，真名写 custom_speaker_id（脚本已这么发）',
+      '  · 预付费 → speaker_id 必须是控制台买槽位后拿到的 S_xxxxxxx',
+      '也可能是账号下没开通「声音复刻」、或没买音色槽位，回控制台「开通管理」确认。',
     ];
   }
   if (status === 404) {
@@ -274,12 +341,12 @@ async function selfTest() {
 
   console.log('\n[2] 请求体形状');
   const body = buildBody(audio, { demoText: '试听这一句', language: 1 });
-  ok(body.speaker_id === '', '不指定代号时 speaker_id 传空串（让服务端分配）');
+  ok(body.speaker_id === 'custom_speaker_id', '不指定代号也传固定值 custom_speaker_id（空串会 55000000）');
   ok(body.audio.format === 'wav', 'format 跟着文件后缀走');
   ok(body.audio.data === audio.data, '音频原样进 data');
   ok(body.language === 1, 'language 默认中文=1（照官方示例）');
   ok(body.extra_params.demo_text === '试听这一句', 'demo_text 在 extra_params 里，不是顶层');
-  ok(!('custom_speaker_id' in body), '没指定名字就不带这个字段');
+  ok(/^custom_zh_/.test(body.custom_speaker_id), '没指定名字时按文件名自动生成 custom_zh_*');
   const named = buildBody(audio, { name: 'custom_zh_laoda' });
   ok(named.speaker_id === 'custom_speaker_id', '后付费模式下 speaker_id 是固定值');
   ok(named.custom_speaker_id === 'custom_zh_laoda', '真名写在 custom_speaker_id');
@@ -322,6 +389,7 @@ async function selfTest() {
   ok(seen && String(seen.headers['x-api-key']) === 'fake-key-should-be-masked', 'X-Api-Key 带上了');
   ok(seen && !!seen.headers['x-api-request-id'], 'X-Api-Request-Id 是个随机串');
   ok(seen && !('authorization' in seen.headers), '新版鉴权不带 Authorization（那是旧版控制台）');
+  ok(seen && !('x-api-resource-id' in seen.headers) && !('resource-id' in seen.headers), '不额外发 Resource-Id（官方只认三个头，多了招 55000000）');
   ok(res.logid === 'selftest-logid', 'X-Tt-Logid 抓回来了（找客服对账要用）');
   ok(res.json && res.json.status === 2, 'status=2 表示能直接拿去合成');
   ok(res.json && res.json.available_training_times === 14, '剩余训练次数带回来了');
@@ -401,7 +469,14 @@ async function selfTest() {
 
     const found = loadCfg();
     const cfg = found.cfg || {};
-    const apiKey = argOf('api-key', cfg.volcanoApiKey || '');
+    /* 两个 key 别混：合成走方舟 Agent Plan，ark- 那把就够；复刻必须用
+       豆包语音控制台签的那把。所以单独留 volcanoCloneKey，没填才退回旧行为。
+       优先级：命令行 --api-key > volcanoCloneKey > volcanoApiKey（向后兼容） */
+    const cliKey = argOf('api-key', '');
+    const cloneKey = String(cfg.volcanoCloneKey == null ? '' : cfg.volcanoCloneKey).trim();
+    const apiKey = cliKey || cloneKey || cfg.volcanoApiKey || '';
+    const keyFrom = cliKey ? '命令行 --api-key'
+      : (cloneKey ? 'config 的 volcanoCloneKey' : 'config 的 volcanoApiKey（方舟 ark- key，复刻会 401）');
     const endpoint = argOf('endpoint', DEFAULT_ENDPOINT);
     const audioArg = argOf('audio', '');
     const name = argOf('name', '');
@@ -409,7 +484,7 @@ async function selfTest() {
     const language = argOf('language', String(DEFAULT_LANGUAGE));
 
     console.log('配置来源：' + (found.path || '(没找到 config.json)'));
-    console.log('API Key：' + mask(apiKey) + (apiKey ? '' : '   ← 一个 key 通吃合成和复刻，不用另填'));
+    console.log('API Key：' + mask(apiKey) + (apiKey ? '   ← 来自 ' + keyFrom : ''));
     console.log('接口：   ' + endpoint);
     console.log('音频：   ' + (audioArg || '(没给)'));
     console.log('代号：   ' + (name || '(不指定，让服务端分配)'));
@@ -418,8 +493,9 @@ async function selfTest() {
     if (!apiKey) {
       console.log('');
       console.log('没找到火山 key。两种给法：');
-      console.log('  1) 先跑 node probe-voice.js 看看 key 在不在（它认的是同一份 config.json）');
-      console.log('  2) 命令行直接给：node clone-voice.js --api-key=xxxx --audio=录音.wav');
+      console.log('  1) 填进 config.json 的 volcanoCloneKey（豆包语音控制台签的那把）');
+      console.log('  2) 命令行直接给：node clone-voice.js --api-key=xxxx --audio=录音.mp3');
+      console.log('注意：合成用的 ark- 方舟 key 在复刻接口上是 401，别直接拿它填。');
       process.exit(2);
     }
 
@@ -457,7 +533,7 @@ async function selfTest() {
         console.log('原始返回：' + String(res.text || '').slice(0, 300));
       }
       console.log('');
-      for (const line of explain(res.status, res.json, res.text)) console.log(line);
+      for (const line of explain(res.status, res.json, res.text, apiKey)) console.log(line);
       process.exit(1);
     }
 

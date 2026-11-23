@@ -1,5 +1,5 @@
 /* ===========================================================================
- * 工具清单 —— 她会用的 7 件东西
+ * 工具清单 —— 她会用的 8 件东西
  *
  * ## 这里的 description 不是注释，是 prompt
  *
@@ -57,6 +57,20 @@ let VISION = null;    // async ({ filePath, question }) => { ok, text }
 
 function setShotBackend(shot) { SHOT = shot && typeof shot.capture === 'function' ? shot : null; }
 function setVisionBackend(fn) { VISION = typeof fn === 'function' ? fn : null; }
+
+/* ---------------------------------------------------------------- 长期记忆
+ * 记忆体的实例在 main.js 里创建（要用 app.getPath('userData')，只有那儿知道），
+ * 这里只留一个口子。没注入 = 老实回「这个外壳没接记忆」，
+ * **绝不**降级成「我记住了」—— 说了记住却什么都没存，比说记不住坏得多：
+ * 老大下次还指望她记得，结果她连自己说过这句话都不算数了。
+ * ---------------------------------------------------------------------- */
+let MEM = null;
+
+/** @param {object|null} mem agent/memory.js 的 createMemory() 返回值；传 null 摘掉 */
+function setMemoryBackend(mem) {
+  MEM = mem && typeof mem.remember === 'function' ? mem : null;
+  return !!MEM;
+}
 
 /* ------------------------------------------------------------------ 格式化 */
 function formatExec(r, cmd) {
@@ -145,7 +159,7 @@ function formatSearchJson(q, raw) {
   const engines = Array.isArray(j.engines) && j.engines.length ? j.engines.join('/') : 'MCP';
   let text = '搜「' + q + '」的结果（来源：' + engines + '）：\n\n' + lines.join('\n\n');
   if (j.directAnswer) text += '\n\n直接答案：' + String(j.directAnswer).slice(0, 600);
-  text += '\n\n（只是搜索摘要。要看全文就再用 web_fetch 打开其中一条。）';
+  text += '\n\n（只是搜索摘要，不是全文。摘要里没有你要的数字 / 名字 / 结论时，下一步是换一个更窄的词再搜一次，或者 web_fetch 打开上面某一条看原文 —— 别在这儿说「我再翻两条看看」，工具没有翻页这个动作。）';
   return { ok: true, text: text, source: engines, count: list.length };
 }
 
@@ -158,7 +172,7 @@ const TOOLS = [
       '比如「黄文轩是谁」「现在几号」「某某最近怎么了」「帮我查一下这个报错」。' +
       '**只要你心里冒出「这是谁 / 这是真的吗 / 现在怎样了」，就先搜一次再说 —— 不要直接答不知道，也不要先反问老大。**' +
       '搜完还是不够再反问；别把「先问清楚」当成默认动作。' +
-      '只有纯闲聊、和你百分百笃定的事（比如 1+1）才不用它，也别在没问题时为了显得勤快乱搜。' +
+      '只有纯闲聊才不用它。**「上一轮搜过」不等于查清了** —— 搜回来的摘要里没有你要的那个数字 / 名字 / 结论，就换个更窄的词再搜一次，或者 web_fetch 打开其中一条看原文；实在搜不到就照实说「搜出来的是别的」。**别嘴上说「我再翻两条看看」然后收工 —— 工具没有「翻两条」这个动作，那句话等于没做。**也别在没问题时为了显得勤快乱搜 —— 但「凭印象觉得知道」不算数，那正是最该搜的时候。' +
       '它返回的是**搜索摘要**，不是全文；要看某一条的内容，再用 web_fetch 打开那个网址。',
     parameters: {
       type: 'object',
@@ -460,7 +474,58 @@ const TOOLS = [
       if (!r || !r.ok) return { ok: false, text: (r && r.text) || '看图失败。' };
       return { ok: true, text: '（' + path.basename(abs) + '）\n' + r.text };
     },
-  },];
+  },
+
+  /* ------------------------------------------------------------ 长期记忆
+   * 这条工具的 description 是**收着写的**：别的工具怕她不用，这条怕她乱用。
+   * pins 只有 12 个位置，乱记十几次就把老大真正交代的事挤掉了 ——
+   * 那比没有这个功能更糟：她以为自己记得，其实早被自己的废话顶掉了。
+   * 所以反面清单列得比正面还长。
+   * -------------------------------------------------------------------- */
+  {
+    name: 'remember',
+    description:
+      '把一件事写进你的长期记忆。写进去就跨重启一直记得，不会被后面的对话压缩冲掉。' +
+      '**只有这几种情况该用它**：老大明说「记住」「以后都用 XX」「别忘了」；' +
+      '他说的是一个长期有效的偏好（怎么称呼他、说话习惯、他忌讳什么、喜欢什么）' +
+      '或者一个以后还要用到的稳定事实（项目用什么包管理器、某台机器怎么连、常用路径在哪）。' +
+      '**这些别记**：这次要做的事、临时的中间结果、你自己的猜测和情绪、' +
+      '当天的安排、闲聊里随口提到的东西、能现查的（时间、股价、报错怎么修）。' +
+      '只有 12 个位置，记满了会挤掉最旧的 —— 乱记等于把真正重要的话顶掉。' +
+      '一次一条，写成一句**能独立看懂**的话（不要「这个」「上面那件事」这种指代），100 字以内。' +
+      '同一句话重复记不会多占位置。' +
+      '看返回值办事：成功了就自然说一句「记下了」，不用把写的内容念一遍；' +
+      '返回失败就如实说没记住 —— **绝对不要**在失败的时候说「我记住了」。',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: '要记住的那句话：一句、能独立看懂、100 字以内' },
+      },
+      required: ['text'],
+    },
+    risk: 'low',
+    timeout_ms: 10000,
+    handler: async (args) => {
+      if (!MEM) return { ok: false, text: '这个外壳没接长期记忆，我记不下来（说了记住也是假的）。' };
+      const t = String((args && args.text) || '').trim();
+      if (!t) return { ok: false, text: '得给一句具体的话，不能是空的。' };
+
+      let r;
+      try {
+        r = MEM.remember(t);
+      } catch (e) {
+        return { ok: false, text: '写记忆的时候出错了：' + String((e && e.message) || e) };
+      }
+      if (!r || !r.ok) return { ok: false, text: '没写进磁盘，这句没记住。别跟老大说记住了。' };
+
+      return {
+        ok: true,
+        text: (r.dup ? '这句之前就记着，时间刷新成刚才：' : '记下了（已写进磁盘，重启也还在）：')
+          + '「' + r.text + '」\n'
+          + '现在一共记着 ' + r.count + ' 条他亲口交代的事，下次开口就能看到。',
+      };
+    },
+  }];
 
 /* ---------------------------------------------------------------- 动态工具
  * MCP 来的工具不在上面这张表里 —— 它们属于**别的进程**，启动之后才知道
@@ -526,6 +591,6 @@ async function call(name, rawArgs, ctx) {
 
 module.exports = {
   TOOLS, toApiTools, byName, call, setWorkspace, getWorkspace, RESULT_MAX,
-  setShotBackend, setVisionBackend,
+  setShotBackend, setVisionBackend, setMemoryBackend,
   registerDynamic, allTools, setSearchBackend,
 };

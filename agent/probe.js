@@ -247,7 +247,11 @@ async function probeLoop() {
   ok('最后有正文', /Node 22/.test(r.text || ''), (r.text || '').slice(0, 40));
   ok('跑过 1 个工具', r.toolLog.length === 1);
   ok('工具执行成功', r.toolLog[0] && r.toolLog[0].ok === true);
-  ok('第一轮就带了 tools', Array.isArray(seen[0].tools) && seen[0].tools.length === 5, String((seen[0].tools || []).length) + ' 个');
+  /* 别写死数字：工具是会加的（remember 就是这么加进来的）。这里要验的是
+     * 「内置工具一个不少地发给了模型」，写成跟 TOOLS.length 对齐才不会再假报警。 */
+  ok('第一轮就带了 tools（内置的一个不少）',
+    Array.isArray(seen[0].tools) && seen[0].tools.length === tools.TOOLS.length,
+    String((seen[0].tools || []).length) + ' 个 / 内置 ' + tools.TOOLS.length + ' 个');
 
   /* history 必须原封不动 —— 存进去的只能是最终文本 */
   ok('history 没被改动', JSON.stringify(history) === before);

@@ -116,8 +116,13 @@ const WRAP_UP_MESSAGE = {
  * `tool_calls`。旧逻辑在 4.5 把「没要工具 + 有正文」当成「她自己说完了」，于是一句
  * 承诺被当成成功交出去：界面上她答应了，磁盘上一个字节都没动。
  *
- * 判据不猜语义，只看硬证据：**整轮 `toolLog` 为空**（一个工具都没执行过），
- * 加上正文短、且带「我来 / 马上 / 这就」这类将来时动词。两条同时成立才推。
+ * 判据不猜语义，只看硬证据：**正文短**，且带「我来 / 马上 / 这就」这类将来时动词，
+ * 或者「我搜一下 / 我看看 / 我查查」这类检索意图。
+ *
+ * 原来还要求「整轮 `toolLog` 为空」（一个工具都没执行过）。2026-11 去掉了：
+ * 她要搜的东西，往往是在**看过屏幕、读过文件之后**才说的 —— 「前面截过图」
+ * 不等于「她答应的那次搜索做了」。用前一步做没做过事来豁免这一句，正好把
+ * 最常见的翻车场景放过去。
  *
  * ⚠️ 和 `WRAP_UP_MESSAGE` 同一条纪律：**只加在请求副本上，不 push 进 `convo`**，
  *    所以它不会留在历史里，也不会污染下一次真实对话。
@@ -130,8 +135,10 @@ const NUDGE_MESSAGE = {
   content:
     '（这是系统提示，不是老大说的）你上一条只是在说要做什么，并没有真的调用任何工具，' +
     '这一轮也就没有产生任何实际改动。' +
-    '如果这件事现在就该动手（写文件、改代码、跑命令），请立刻发出对应的工具调用，' +
+    '如果这件事现在就该动手（搜资料用 web_search、读某个网页用 web_fetch、' +
+    '看屏幕用 screenshot、写文件改代码跑命令都有对应的工具），请立刻发出那个工具调用，' +
     '不要再用一句话表示「我来」。' +
+    '**「我搜一下」「我看看」「我查查」尤其不算动作** —— 那是说了一句，不是搜过一次。' +
     '如果你那句话本来不是在承诺动手（比如只是回答问题，或者还得先问清楚要什么），' +
     '就忽略这条提示，按你的判断继续。',
 };
@@ -141,18 +148,38 @@ const PROMISE_RE =
   /(我来|我这就|我马上|现在就|立刻|马上开始|这就开始|开始实现|动手做|我帮你|稍等|这就去|我现在去)/;
 
 /**
+ * 「说要去查，但压根没去查」的意图词。
+ *
+ * 真实翻车：老大让她查个东西，她回一句「我搜一下」—— 这一轮一个工具都没要，
+ * 于是被 4.5 当成「她自己说完了」交出去。界面上她答应了，`web_search` 一次都没调；
+ * 下一轮她又说「我看看」，看起来就是「说要搜、没搜、又说」，一句一句空转。
+ *
+ * 上面那条 PROMISE_RE 只认「我来 / 我这就 / 稍等」这类**动手**承诺，
+ * 而搜索场景里最常说的恰是「我搜一下」「我查查」「我看看」—— 一个都不在表里，
+ * 所以这个 bug 能一直活着。
+ *
+ * 前置必须带「我 / 让我 / 等我 / 咱」：光一个「看看」在「你看看这样行不行」里
+ * 是**请求老大动手**，不是她的承诺，不能推她。
+ */
+const SEARCH_RE =
+  /(?:我|让我|等我|咱)[^。！？\n]{0,8}?(?:去搜|去查|上网搜|上网查|搜一下|搜一搜|搜搜|搜下|查一下|查查|查下|找一下|找找|看一下|看看|瞅瞅|瞄一眼|翻一下|再翻|翻翻|翻两|翻几|翻页)/;
+
+/**
  * 这句话是不是「只表态」。
  *
- * 长度上限 200：真正的实质回答（尤其带代码/步骤的）都长，一句承诺都很短。
- * 超过 200 字还判成空承诺的话，推她一次也只是多说一句，代价可接受 ——
- * 所以这里不用更聪明的判据，聪明的判据反而更容易漏。
+ * 长度上限：动手承诺 200 字、检索承诺 60 字。真正的实质回答（尤其带代码/步骤的）
+ * 都长，一句承诺都很短。超过上限还判成空承诺的话，推她一次也只是多说一句，
+ * 代价可接受 —— 所以这里不用更聪明的判据，聪明的判据反而更容易漏。
  */
 function looksLikePromiseOnly(text) {
   const t = String(text || '').trim();
   if (!t) return false;
-  if (t.length > 200) return false;
   if (t.includes('```')) return false;
-  return PROMISE_RE.test(t);
+  /* 动手承诺：原来的判据，上限 200 字 */
+  if (t.length <= 200 && PROMISE_RE.test(t)) return true;
+  /* 检索承诺：短得多才认 —— 超过 60 字基本是在讲内容，不是在表态 */
+  if (t.length <= 60 && SEARCH_RE.test(t)) return true;
+  return false;
 }
 
 /* 手写的信号合并（见文件头：Node 18 没有 AbortSignal.any） */
@@ -202,6 +229,11 @@ function ensureCallId(call, step, i) {
  * @param {Function} [o.onEvent]   过程事件：step / tool:start / tool:done / tool:note
  * @param {AbortSignal} [o.signal] 老大按了停
  * @param {number} [o.maxSteps]    不传 = 不限步（Infinity）。只有自检探针会传。
+ * @param {number} [o.timeoutMs]   整轮的时间预算，不传 = TURN_TIMEOUT（90s）。
+ *                                 主动搭话会压到几十秒以内 —— 那是没人看着的时候在跑。
+ * @param {string[]} [o.toolAllow] 工具白名单（按名字）。不传 = 全部（行为跟以前一致）。
+ *                                 主动搭话只给搜索：**没人看着的时候**，能动手的选项每多一个
+ *                                 就多一份风险，见 main.js 的 PROACTIVE_TOOLS。
  * @returns {Promise<{text:string, steps:number, aborted:boolean, capped:boolean,
  *                    wrapUp:boolean, exhausted:boolean, toolLog:Array, error:any}>}
  *          `capped`    = 这次收口是因为额度（步数/时间）用尽，而不是她自己说完了
@@ -213,6 +245,21 @@ async function runTurn(o) {
   const ask = opts.ask;
   if (typeof ask !== 'function') throw new Error('runTurn 少给了 ask');
   const maxSteps = Number(opts.maxSteps) || MAX_STEPS;
+
+  /* 时间预算允许调用方收紧。默认那套（90s 硬闸、20s 收口预留）对「她自己找话说」
+   * 这种场景完全没意义：她在后台跑，老大不会盯着看，等 90 秒只会让一句话在半小时后
+   * 突然冒出来。
+   *
+   * ⚠ 收口预留必须**跟着按比例缩**。硬套 20 秒的话，预算给 12 秒时软截止会算成
+   *    「开始之前 8 秒」—— 第一步就直接是收口轮，工具一个都跑不了，而且没有任何报错。 */
+  const budgetMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : TURN_TIMEOUT;
+  const wrapReserve = Math.min(WRAPUP_RESERVE, Math.max(3000, Math.round(budgetMs * 0.25)));
+
+  /* 工具白名单。两道闸：发出去的时候只发这几样（apiTools），执行的时候再核一遍
+   * （下面的 allowSet）—— 理由见执行那段。 */
+  const allowList = Array.isArray(opts.toolAllow) ? opts.toolAllow.filter(Boolean) : null;
+  const allowSet = allowList ? new Set(allowList) : null;
+
   const emit = (kind, payload) => {
     if (typeof opts.onEvent !== 'function') return;
     try { opts.onEvent(kind, payload); } catch (e) { /* 界面出错不能连累对话 */ }
@@ -230,13 +277,15 @@ async function runTurn(o) {
   const wrapUpIteration = maxToolRounds + 1;
 
   const startedAt = Date.now();
-  const softDeadlineAt = startedAt + SOFT_DEADLINE;
+  const softDeadlineAt = startedAt + (budgetMs - wrapReserve);
 
   /* 整轮的自我约束：不只靠外面的超时，turn 自己也有一根表 */
   const turnCtrl = new AbortController();
-  const timer = setTimeout(() => turnCtrl.abort(new Error('TURN_TIMEOUT')), TURN_TIMEOUT);
+  const timer = setTimeout(() => turnCtrl.abort(new Error('TURN_TIMEOUT')), budgetMs);
   const merged = mergeSignals([opts.signal, turnCtrl.signal]);
-  const apiTools = tools.toApiTools();
+  const apiTools = allowSet
+    ? tools.toApiTools(tools.allTools().filter((t) => allowSet.has(t.name)))
+    : tools.toApiTools();
 
   const convo = [{ role: 'system', content: String(opts.system || '') }]
     .concat(Array.isArray(opts.history) ? opts.history : []);
@@ -397,11 +446,11 @@ async function runTurn(o) {
         /**
          * ⚠️ 只说要动手、却没真的动手 —— 不能当成成功交出去。
          *
-         * 判据见 `looksLikePromiseOnly` 的注释：整轮零工具执行 + 短句 + 将来时动词。
+         * 判据见 `looksLikePromiseOnly` 的注释：短句 + 将来时动词（或检索意图）。
          * 推她一次（最多一次），让她要么真的调用工具，要么把那句话变成实质回答。
          * 推不动也不要紧：下一轮再走到这里时 `nudged` 已经是 true，会照原样返回。
          */
-        if (!isWrapUp && !nudged && toolLog.length === 0 && looksLikePromiseOnly(said)) {
+        if (!isWrapUp && !nudged && looksLikePromiseOnly(said)) {
           nudged = true;
           pendingNudge = true;
           emit('tool:note', { text: '她只说了要做、没真的动手，推她一次' });
@@ -443,7 +492,13 @@ async function runTurn(o) {
         const name = call.function.name;
         emit('tool:start', { id: call.id, name, args: call.function.arguments });
 
-        const out = await tools.call(name, call.function.arguments, ctx);
+        /* 白名单在**执行侧**再拦一道。模型看不见白名单外的工具，正常不会要；
+         * 但撞上 max_tokens 截断、或者收口轮那句「用手上已有的结果」之后，它偶尔
+         * 仍会硬要一个（run_command 这类）。这一层不能省 —— 主动搭话是老大不在看着
+         * 的时候在跑，放行一次就等于让程序在他不知情时动他的电脑。 */
+        const out = (allowSet && !allowSet.has(name))
+          ? { ok: false, text: '这一轮没给你「' + name + '」这个工具，能用的只有：' + allowList.join(' / ') }
+          : await tools.call(name, call.function.arguments, ctx);
         const content = clip(out.text || '(没有输出)');
 
         toolLog.push({ step: iteration, name, ok: out.ok, text: content });

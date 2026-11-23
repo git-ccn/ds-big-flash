@@ -277,7 +277,7 @@ async function webSearch(args) {
     return {
       ok: true,
       text: '搜「' + q + '」的结果（来源：' + t.name + '）：\n\n' + lines.join('\n\n') +
-        '\n\n（只是搜索摘要。要看全文就再用 web_fetch 打开其中一条。）',
+        '\n\n（只是搜索摘要，不是全文。摘要里没有你要的数字 / 名字 / 结论时，下一步是换一个更窄的词再搜一次，或者 web_fetch 打开上面某一条看原文 —— 别在这儿说「我再翻两条看看」，工具没有翻页这个动作。）',
       source: t.name, count: hits.length,
     };
   }

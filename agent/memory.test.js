@@ -368,6 +368,143 @@ function askJunk() {
       + (bytes / Math.max(1, rawChars * 3)).toFixed(2) + ' 倍于原文 UTF-8 最小体积）');
     assert.ok(bytes < rawChars * 3, '落盘比原文还大就白压了');
   });
+  console.log('\n[memory] 老大亲口让她记的事（pins）');
+  {
+    const dir = tmpDir();
+    const m = M.createMemory({ dir });
+    m.load();
+
+    let first = null;
+    ok('remember 写进去：当场就能在 promptBlock 里看到', () => {
+      first = m.remember('老大要我一直叫他老大，不要用「您」');
+      assert.strictEqual(first.ok, true);
+      assert.strictEqual(first.count, 1);
+      const blk = m.promptBlock();
+      assert.ok(blk.indexOf('老大要我一直叫他老大') >= 0, blk);
+      assert.ok(blk.indexOf('老大亲口让你记住的') >= 0, 'pins 该单独成段');
+    });
+
+    ok('主动记的**当场落盘**，不用等 flush（说记住了就是真记住了）', () => {
+      assert.strictEqual(m.describe().dirty, false, '还是 dirty 就说明没写下去');
+      assert.ok(fs.existsSync(m.file));
+      assert.ok(first.bytes > 0);
+    });
+
+    ok('关掉再打开：还在', () => {
+      const b = M.createMemory({ dir });
+      const r = b.load();
+      assert.strictEqual(r.pins, 1);
+      assert.ok(b.promptBlock().indexOf('老大要我一直叫他老大') >= 0);
+    });
+
+    ok('同样的话说两遍不占新位置（只刷新时间）', () => {
+      const r = m.remember('老大要我一直叫他老大，不要用「您」');
+      assert.strictEqual(r.dup, true);
+      assert.strictEqual(m.pins.length, 1);
+    });
+
+    ok('空话拒收（不许拿一条没用的记忆占位置）', () => {
+      assert.strictEqual(m.remember('').ok, false);
+      assert.strictEqual(m.remember('   ').ok, false);
+      assert.strictEqual(m.remember('好').ok, false);
+      assert.strictEqual(m.pins.length, 1);
+    });
+
+    ok('超长的收到 100 字以内（别让一条记忆吃掉整个提示词）', () => {
+      m.remember('很长的一句话'.repeat(60));
+      const last = m.pins[m.pins.length - 1].text;
+      assert.ok(last.length <= M.POINT_MAX + 1, '长度 ' + last.length);
+    });
+  }
+
+  console.log('\n[memory] pins 与自动压缩互不干扰（这条不做，功能等于假的）');
+  {
+    const dir = tmpDir();
+    const m = M.createMemory({ dir, keepRecent: 4, compactAt: 6 });
+    m.load();
+    m.remember('老大说这个项目一律用 pnpm，不用 npm');
+
+    /* 聊够几条，逼它压一次 —— 这次模型会**整版重写** points */
+    for (const line of conv(4)) m.push(line.role, line.content);
+    const r = await m.compact(async () => ({ text: '老大最近在折腾桌面宠物\n他喜欢简短的回答' }));
+
+    ok('压缩确实走了模型重写那条路（前提得成立）', () => {
+      assert.strictEqual(r.ok, true);
+      assert.strictEqual(r.via, 'model');
+      assert.ok(m.points.length > 0, '前提不成立，下面的断言就没意义');
+    });
+
+    ok('模型整版重写之后，pins 一条不少', () => {
+      assert.strictEqual(m.pins.length, 1, '压缩把老大交代的事冲掉了，等于没记');
+      assert.ok(m.pins[0].text.indexOf('pnpm') >= 0);
+      const blk = m.promptBlock();
+      assert.ok(blk.indexOf('pnpm') >= 0);
+      assert.ok(blk.indexOf('桌面宠物') >= 0, '自动要点也该在');
+      /* 可信的先读：pins 段在 points 段前面 */
+      assert.ok(
+        blk.indexOf('老大亲口让你记住的') < blk.indexOf('之前跟老大聊过、被压缩下来的'),
+        '两段的顺序反了',
+      );
+    });
+
+    ok('pins 也进磁盘了（重启还在）', () => {
+      const b = M.createMemory({ dir });
+      const rr = b.load();
+      assert.strictEqual(rr.pins, 1);
+      assert.ok(b.promptBlock().indexOf('pnpm') >= 0);
+    });
+
+    ok('reset 只清对话，老大交代的事留着', () => {
+      m.reset();
+      assert.strictEqual(m.recent.length, 0);
+      assert.strictEqual(m.pins.length, 1);
+    });
+
+    ok('forget 才是真忘：连 pins 一起清', () => {
+      m.forget();
+      assert.strictEqual(m.pins.length, 0);
+      assert.strictEqual(m.promptBlock(), '');
+      const b = M.createMemory({ dir });
+      b.load();
+      assert.strictEqual(b.pins.length, 0, '忘了却没写进磁盘，下次又冒出来');
+    });
+  }
+
+  console.log('\n[memory] pins 封顶');
+  {
+    const dir = tmpDir();
+    const m = M.createMemory({ dir });
+    m.load();
+    for (let k = 0; k < M.MAX_PINS + 5; k += 1) m.remember('第' + k + '条：老大交代的事');
+    ok('超过 MAX_PINS 丢最旧的（新的比旧的值钱）', () => {
+      assert.strictEqual(m.pins.length, M.MAX_PINS);
+      const all = m.pins.map((p) => p.text).join('|');
+      assert.ok(all.indexOf('第0条') < 0, '最旧的该被挤掉');
+      assert.ok(all.indexOf('第' + (M.MAX_PINS + 4) + '条') >= 0, '最新的必须在');
+    });
+  }
+
+  console.log('\n[memory] 升级前的老记忆文件（没有 pins 字段）');
+  {
+    const dir = tmpDir();
+    const a = M.createMemory({ dir });
+    a.load();
+    a.push('user', '以前的一句对话');
+    a.saveSync();
+    /* 手动抹掉 pins 字段，模拟加这个功能之前存下来的文件 */
+    const obj = JSON.parse(zlib.gunzipSync(fs.readFileSync(a.file)).toString('utf8'));
+    delete obj.pins;
+    fs.writeFileSync(a.file, zlib.gzipSync(Buffer.from(JSON.stringify(obj), 'utf8')));
+
+    const b = M.createMemory({ dir });
+    const r = b.load();
+    ok('没有 pins 字段：当空读，不报错、旧内容不丢', () => {
+      assert.strictEqual(r.ok, true);
+      assert.strictEqual(r.pins, 0);
+      assert.ok(b.recent.length > 0, '升级不该把老记忆读丢');
+    });
+  }
+
   console.log('\n============================');
   console.log('通过 ' + pass + ' 项，失败 ' + fails.length + ' 项');
   if (fails.length) {

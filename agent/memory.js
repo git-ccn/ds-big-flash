@@ -18,9 +18,11 @@
  *   - 任何磁盘错误都吞掉：记忆坏了最多少记几句，绝不该让程序起不来。
  *
  * 数据结构：
+ *   pins    老大亲口让她记住的事（每条 ≤ 100 字，最多 12 条）—— 进 system prompt，
+ *           **不参与压缩**，只有 forget() 能清。
  *   points  长期要点（每条 ≤ 100 字，最多 30 条）—— 进 system prompt
  *   recent  最近几轮原文（≤ keepRecent 条）—— 重启时还原成 history
- *   两者分工：要点负责"很久以前"，原文负责"刚才说了啥"。
+ *   三者分工：pins 负责"他交代过的"，points 负责"很久以前"，原文负责"刚才说了啥"。
  * ========================================================================= */
 'use strict';
 
@@ -37,6 +39,7 @@ const KEEP_LIVE = 4;          // 压缩时**不参与**压缩的尾巴（2 轮�
 const COMPACT_AT = 10;        // recent 涨到这么多条就压
 const MAX_POINTS = 30;        // 长期要点上限（30×100 字 ≈ 3k 字，提示词还扛得住）
 const POINT_MAX = 100;        // 单条要点最多几个字
+const MAX_PINS = 12;          // 「老大亲口让她记的」上限（和 points 分开数）
 const SOFT_CHARS = 4000;      // recent 原文总字数超这个也压（防止几条超长消息绕过条数限制）
 const FEED_MAX = 12000;       // 喂给模型的旧对话最多这么多字，多了砍最旧的
 const MODEL_TIMEOUT = 2500;   // 模型摘要最多等这么久 —— 老大点退出时不能干等
@@ -62,6 +65,19 @@ function sanitizePoints(arr) {
     .filter((p) => typeof p === 'string' && p.trim())
     .map((p) => clip(p, POINT_MAX))
     .slice(-MAX_POINTS);
+}
+
+/* pins 是老大交代的，从磁盘读回来同样不信：类型不对、空的、超长的都收拾掉。
+ * 兼容纯字符串（万一哪天有人手改过文件），当 t=0 收下，不丢内容。 */
+function sanitizePins(arr) {
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  for (const p of arr) {
+    const text = clip(typeof p === 'string' ? p : (p && p.text), POINT_MAX);
+    if (!text) continue;
+    out.push({ text, t: Number(p && p.t) || 0 });
+  }
+  return out.slice(-MAX_PINS);
 }
 
 function sanitizeRecent(arr) {
@@ -113,6 +129,7 @@ function createMemory(opts) {
   const modelTimeout = Math.max(300, Number(o.timeout) || MODEL_TIMEOUT);
 
   let points = [];
+  let pins = [];      // 老大亲口让她记的（不参与压缩，见 remember）
   let recent = [];
   let stat = blankStat();
   let lastCompactAt = 0;
@@ -141,11 +158,12 @@ function createMemory(opts) {
       return { ok: false, corrupt: true, error: e };
     }
     points = sanitizePoints(obj && obj.points);
+    pins = sanitizePins(obj && obj.pins);
     recent = sanitizeRecent(obj && obj.recent);
     stat = Object.assign(blankStat(), (obj && obj.stat) || {});
     lastCompactAt = Number(obj && obj.lastCompactAt) || 0;
     dirty = false;
-    return { ok: true, points: points.length, recent: recent.length };
+    return { ok: true, points: points.length, pins: pins.length, recent: recent.length };
   }
 
   /* ---------------------------------------------------------------- 写 */
@@ -155,6 +173,7 @@ function createMemory(opts) {
       updatedAt: new Date().toISOString(),
       lastCompactAt,
       points,
+      pins,
       recent,
       stat,
     };
@@ -205,6 +224,37 @@ function createMemory(opts) {
   function needsCompact() {
     if (recent.length >= compactAt) return true;
     return recentChars() >= SOFT_CHARS;
+  }
+
+  /* -------------------------------------------------- 老大让她自己记住的 */
+  /* 和 points 的分工（这块是整个记忆里最容易做错的地方）：
+   *   points = 聊着聊着**自动压出来**的，下一次模型摘要会**整版重写**它；
+   *   pins   = 她当场写下的，**永不参与压缩**，只有老大能让她忘掉。
+   * 要是把两者合成一个数组，那老大刚交代完「以后叫我老大」，下次压缩
+   * 模型一重写就可能把它洗掉 —— 功能看着能用，实际一次都不该指望。
+   * 所以宁可多一个字段，也要把「他亲口说的」和「你自己总结的」分开。 */
+  function remember(text) {
+    const t = clip(text, POINT_MAX);
+    if (!t || t.length < 2) return { ok: false, reason: 'empty' };
+
+    /* 同样的话说两遍（模型偶尔会）不占新位置，只把时间刷新成最近这次 */
+    for (const p of pins) {
+      if (p.text === t) {
+        p.t = Date.now();
+        dirty = true;
+        const s0 = saveSync();
+        return { ok: s0.ok, dup: true, count: pins.length, text: t };
+      }
+    }
+
+    pins.push({ text: t, t: Date.now() });
+    /* 超上限丢最旧的 —— 和 points 一个方向：新的比旧的值钱 */
+    if (pins.length > MAX_PINS) pins = pins.slice(-MAX_PINS);
+    dirty = true;
+    /* 主动记的**当场落盘**。自动压缩那条路可以攒着一起写（省 SSD），
+     * 这条路不行：她刚说完「我记住了」下一秒崩了，那句承诺就是空话。 */
+    const s1 = saveSync();
+    return { ok: s1.ok, dup: false, count: pins.length, text: t, bytes: s1.bytes || 0 };
   }
 
   /* ------------------------------------------------------- 本地兜底压缩 */
@@ -345,16 +395,26 @@ function createMemory(opts) {
   }
 
   /* 拼进 system prompt 的那一段。没有记忆时返回空串 ——
-     空着就别往提示词里塞「（空）」，那只会白白占字。 */
+     空着就别往提示词里塞「（空）」，那只会白白占字。
+
+     两段分开列，因为**可信度不一样**：pins 是老大亲口让她记的，points 是
+     模型自己压出来的二手总结。冲突时得让她听 pins 的，混成一段就分不出了。
+     只有 points 时输出和以前**逐字一致** —— 提示缓存和已有单测都靠这条。 */
   function promptBlock() {
-    if (!points.length) return '';
-    return [
-      '',
-      '',
-      '【你记得的事 · 之前跟老大聊过、被压缩下来的】',
-      points.map((p) => '- ' + p).join('\n'),
-      '这些是旧记忆，不是这次对话。别主动复述、别当成刚发生的事；跟这次说的冲突时，以这次为准。',
-    ].join('\n');
+    if (!pins.length && !points.length) return '';
+    const out = ['', ''];
+    if (pins.length) {
+      out.push('【老大亲口让你记住的 · 最优先，和下面那段冲突时以这里为准】');
+      out.push(pins.map((p) => '- ' + p.text).join('\n'));
+      out.push('这些是他明确交代过要你记着的，当成你本来就知道的事就行，不用刻意提起「你记过」。');
+    }
+    if (points.length) {
+      if (pins.length) out.push('');
+      out.push('【你记得的事 · 之前跟老大聊过、被压缩下来的】');
+      out.push(points.map((p) => '- ' + p).join('\n'));
+      out.push('这些是旧记忆，不是这次对话。别主动复述、别当成刚发生的事；跟这次说的冲突时，以这次为准。');
+    }
+    return out.join('\n');
   }
 
   /* 清空对话：忘掉这次聊的（recent），但**保留** points。
@@ -368,6 +428,7 @@ function createMemory(opts) {
 
   function forget() {
     points = [];
+    pins = [];
     recent = [];
     stat = blankStat();
     lastCompactAt = 0;
@@ -379,6 +440,7 @@ function createMemory(opts) {
     return {
       file,
       points: points.length,
+      pins: pins.length,
       recent: recent.length,
       recentChars: recentChars(),
       bytes: stat.charsOut || 0,
@@ -391,9 +453,10 @@ function createMemory(opts) {
   }
 
   return {
-    load, saveSync, push, needsCompact, compact, flush,
+    load, saveSync, push, remember, needsCompact, compact, flush,
     recentSnapshot, promptBlock, reset, forget, describe,
     get points() { return points.slice(); },
+    get pins() { return pins.slice(); },
     get recent() { return recent.slice(); },
     get file() { return file; },
     get dirty() { return dirty; },
@@ -402,5 +465,5 @@ function createMemory(opts) {
 
 module.exports = {
   createMemory, parsePoints, clip,
-  FILE_NAME, KEEP_RECENT, KEEP_LIVE, COMPACT_AT, MAX_POINTS, POINT_MAX, MODEL_TIMEOUT,
+  FILE_NAME, KEEP_RECENT, KEEP_LIVE, COMPACT_AT, MAX_POINTS, MAX_PINS, POINT_MAX, MODEL_TIMEOUT,
 };

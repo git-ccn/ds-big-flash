@@ -36,7 +36,7 @@ eq(voice.normProvider('火山'), 'volcano', 'normProvider: 中文别名');
 eq(voice.voicesOf('volcano'), voice.VOLCANO_VOICES, 'voicesOf: 火山给火山音色');
 eq(voice.defaultVoiceOf('volcano'), voice.VOLCANO_VOICES[0].name, 'defaultVoiceOf: 火山默认音色');
 ok(voice.VOLCANO_VOICES.every((v) => v.name && v.label), '火山音色每项都有 name + label');
-ok(voice.VOLCANO_VOICES.every((v) => /_bigtts$/.test(v.name)), '火山音色都是 2.0 的 *_bigtts');
+ok(voice.VOLCANO_VOICES.every((v) => /_bigtts$/.test(v.name) || /^S_[A-Za-z0-9]+$/.test(v.name)), '火山音色是 2.0 官方音色（*_bigtts）或复刻音色（S_）');
 
 ok(voice.belongsTo('zh_female_vv_uranus_bigtts', 'volcano'), 'belongsTo: bigtts 归火山');
 ok(!voice.belongsTo('zh_female_vv_uranus_bigtts', 'edge'), 'belongsTo: bigtts 不归 edge');
@@ -280,6 +280,27 @@ function listen() {
     eq(b.hit.length, 1, '鉴权类错误：第二个入口也敲了');
     a.s.close();
     b.s.close();
+  }
+
+  /* ---------- 音色和资源必须对上 ----------
+     复刻音色（S_xxx）只能配 seed-icl-2.0，官方音色只能配 seed-tts-2.0。
+     配错时服务端只回一句 55000000「resource ID is mismatched with speaker」，
+     不告诉你是哪一项错了 —— 老大在菜单里换个音色就会踩到。
+     规则写在 main.js 的 volcanoResourceOf 里，这里把它抽出来直接跑。 */
+  {
+    const fs2 = require('fs');
+    const path2 = require('path');
+    const src = fs2.readFileSync(path2.join(__dirname, '..', 'main.js'), 'utf8');
+    const m = src.match(/function volcanoResourceOf\(voiceName, configured\) \{[\s\S]*?\n\}/);
+    ok(!!m, 'main.js 里还有 volcanoResourceOf');
+    const f2 = new Function(m[0] + '; return volcanoResourceOf;')();
+    eq(f2('S_l80ebQ7m2', 'seed-tts-2.0'), 'seed-icl-2.0', '复刻音色：配置写错也掰到 seed-icl-2.0');
+    eq(f2('S_l80ebQ7m2', ''), 'seed-icl-2.0', '复刻音色：空配置也给 seed-icl-2.0');
+    eq(f2('zh_female_vv_uranus_bigtts', 'seed-icl-2.0'), 'seed-tts-2.0', '官方音色：残留的复刻资源要让开');
+    eq(f2('zh_female_vv_uranus_bigtts', ''), 'seed-tts-2.0', '官方音色 + 空配置');
+    eq(f2(null, 'seed-tts-1.0'), 'seed-tts-1.0', '没音色时尊重手填的配置');
+    eq(f2('S_', 'seed-tts-2.0'), 'seed-tts-2.0', 'S_ 后面没字符不算复刻音色');
+    ok(/resourceId:\s*volcanoResourceOf\(/.test(src), 'voiceSay 真的调用了它（别只定义不用）');
   }
 
   srv.close();
