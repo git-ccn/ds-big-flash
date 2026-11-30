@@ -10,14 +10,20 @@ NVIDIA Corporation/
 umdlogs/
 
 # ---- 编辑器/脚本产生的备份（本项目历史上有一堆） ----
-*.bak
-*.bak-*
+# 用 *.bak* 一并盖住 .bak2 / .bak3 / .bak-时间戳 这些变体。
+# 原来写的是 *.bak 和 *.bak-*，漏掉了 .bak2 这种，所以它们一直挂在未跟踪列表里。
+*.bak*
 *.orig
 *.rej
 
-# ---- 调试用的音频产物 ----
+# ---- 改代码时临时写的一次性补丁/探针脚本（根目录、下划线开头） ----
+# 注意只盯根目录：agent/mcp/_probe.js、_verify.js 是正经的 MCP 排障工具，要跟着仓库走。
+/_*.js
+
+# ---- 调试用的音频产物（探针跑完会自己重新生成，不必入库） ----
 *-test-*.mp3
 voice-test.mp3
+voice-apply-check.mp3
 _mimo-test.mp3
 _mimo-*.mp3
 

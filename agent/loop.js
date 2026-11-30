@@ -182,6 +182,53 @@ function looksLikePromiseOnly(text) {
   return false;
 }
 
+/**
+ * 「已经做完了」的完成态声明。
+ *
+ * 上面两条正则只认**将来时**（我这就写 / 我搜一下），防不住这一类：
+ * 老大让她写个文件，她一个 tool_calls 都没发，回一句「写好了，存在 notes/a.md」。
+ * looksLikePromiseOnly 判 false → 4.5 当成「她自己说完了」交出去 → 界面上
+ * 她答应了、磁盘上一个字节都没有。老大打开文件是空的，只能以为工具坏了。
+ *
+ * 实测（2026-02，用假的 ask 驱动 runTurn）：这一条以前确实一路放行。
+ */
+const CLAIM_DONE_RE =
+  /(已经?(给你)?(写好|写完|创建|新建|建好|保存|存好|存到|改好|修改好|改完|生成|做好|跑完|执行完|搜完|查完|下载好|整理好|弄好)|(写好|写完|建好|创建好|保存好|存好|改好|改完|做好|搞定|弄好|画好)了|已(经)?保存|已(经)?创建|已(经)?写入|已(经)?新建|文件(已经)?(在|放在)|保存到|存到|放到)/;
+
+/**
+ * 老大这一句是不是在让她动手。
+ *
+ * 只用来给上面那条加个门：纯闲聊（「今天好累」「我记住了」）不命中，
+ * 免得每次夸她一句都被推一轮、白烧一次调用。
+ */
+const ACTION_ASK_RE =
+  /(写|建|创建|新建|保存|存到|存成|改|修改|删|移除|跑|运行|执行|搜|查|下载|生成|做|画|整理|重命名|复制|移动|截图|看看)/;
+
+/**
+ * 她是不是在**没动过手**的情况下声称做完了。
+ *
+ * 三个条件缺一不可：
+ *   ① 这一轮一个工具都没有执行过（toolLog 为空）—— 真跑过的轮次不归这条管；
+ *   ② 正文里有完成态声明；
+ *   ③ 老大最后一句确实是在让她动手。
+ *
+ * @param {string} text     她这一轮的正文
+ * @param {Array}  history  这一轮开始前的历史（role/content）
+ */
+function claimsDoneWithoutDoing(text, history) {
+  const t = String(text || '').trim();
+  if (!t) return false;
+  if (t.includes('```')) return false;
+  if (!CLAIM_DONE_RE.test(t)) return false;
+  const h = Array.isArray(history) ? history : [];
+  for (let i = h.length - 1; i >= 0; i -= 1) {
+    const m = h[i];
+    if (m && m.role === 'user' && typeof m.content === 'string') return ACTION_ASK_RE.test(m.content);
+  }
+  return false;
+}
+
+
 /* 手写的信号合并（见文件头：Node 18 没有 AbortSignal.any） */
 function mergeSignals(signals) {
   const ctrl = new AbortController();
@@ -304,6 +351,7 @@ async function runTurn(o) {
   let lastText = '';             // 她最近一次真的说出过的话 —— 撞硬闸时唯一能交出去的东西
   let wrapUpSaid = '';           // **收口轮自己**说出的正文：末端判据只认它，见下面 5
   let pendingNudge = false;      // 下一轮要不要带上那句「你现在就动手」的提示
+  let pendingNudgeMsg = null;    // 推她的具体那句话（不填就走 NUDGE_MESSAGE）
   let nudged = false;            // 推过了就不再推（只推一次，避免反复烧调用）
   let truncatedRetried = false;  // 被 max_tokens 截断后重给的那次机会用掉了没（同样只给一次）
 
@@ -359,7 +407,8 @@ async function runTurn(o) {
       /* 「光说不动」的推动提示：只在这一次请求的副本里，带上就清掉，绝不进 convo */
       if (pendingNudge) {
         pendingNudge = false;
-        messages = messages.concat([NUDGE_MESSAGE]);
+        messages = messages.concat([pendingNudgeMsg || NUDGE_MESSAGE]);
+        pendingNudgeMsg = null;
       }
       const r = await ask({
         messages,
@@ -456,6 +505,31 @@ async function runTurn(o) {
           emit('tool:note', { text: '她只说了要做、没真的动手，推她一次' });
           continue;
         }
+        /**
+         * ⚠️ 「声称做完了、其实一个工具都没调」——和上面那条是一对，判据正好相反：
+         *    上面防将来时，这条防**完成态**。以前只有前者，于是她说「写好了」
+         *    就一路放行，老大打开文件是空的。
+         *
+         * 推一次的成本是**多一次模型调用**（闲聊判据已经拦过一道），
+         * 换的是「她不会谎报干完了」，这个交换划算。
+         */
+        if (!isWrapUp && !nudged && toolLog.length === 0 && claimsDoneWithoutDoing(said, opts.history)) {
+          nudged = true;
+          pendingNudge = true;
+          pendingNudgeMsg = {
+            role: 'user',
+            content:
+              '（这是系统提示，不是老大说的）你说这件事已经做完了，但这一轮你**一个工具都没有调用**，'
+              + '所以磁盘上、屏幕上什么都没有发生 —— 老大去看会是空的。\n'
+              + '如果真的还没做，现在就把该调的工具调了（写文件是 write_file，跑命令是 run_command，'
+              + '搜是 web_search，看屏幕是 screenshot）。\n'
+              + '如果你刚才那句话只是口语（「懂了」「记住了」这种，并不涉及真的改动），'
+              + '就忽略这条提示，把话说清楚即可，不要为了应付我去乱调工具。',
+          };
+          emit('tool:note', { text: '她说已经做完了，但这一轮一个工具都没跑过，让她核实或真的动手' });
+          continue;
+        }
+
         return { text: said, steps: iteration, aborted: false, capped: sawWrapUp, wrapUp: isWrapUp, exhausted: false, toolLog, error: null };
       }
 
@@ -577,5 +651,5 @@ async function runTurn(o) {
 module.exports = {
   runTurn, mergeSignals, ensureCallId,
   MAX_STEPS, TURN_TIMEOUT, SOFT_DEADLINE, WRAPUP_RESERVE, WRAP_UP_MESSAGE, TOOL_TEXT_MAX,
-  NUDGE_MESSAGE, looksLikePromiseOnly,
+  NUDGE_MESSAGE, looksLikePromiseOnly, claimsDoneWithoutDoing, CLAIM_DONE_RE,
 };

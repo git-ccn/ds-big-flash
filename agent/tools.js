@@ -327,6 +327,65 @@ const TOOLS = [
     },
   },
 
+  /* ---------------------------------------------------------------- 看目录
+   * 她"看目录"的需求一直在，但工具表里从来没有这一件：提示词写着"看目录"，
+   * 实际只能拿 read_file 猜路径（报错让她改用 run_command 跑 dir），
+   * 而 run_command 要弹审批 —— 多挨一次点头，她就干脆回头问老大了。
+   * 只读、不审批、只回名字和大小（不回内容），风险跟 read_file 同级。 */
+  {
+    name: 'list_dir',
+    description:
+      '看一个目录里有什么：文件和文件夹的名字、大小。**回的不是文件内容** —— 要看内容再用 read_file。' +
+      '老大说「看看这个文件夹」「项目里都有什么」「桌面上都有些啥」，' +
+      '或者你要读某个文件却不确定它叫什么、放在哪儿时，先用它看一眼，别拿路径一个个猜。' +
+      '不传 path 就列工作文件夹。',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: '要看哪个目录。绝对（D:/a/b）或相对（相对工作文件夹）都行，不传就是工作文件夹' },
+        all: { type: 'boolean', description: '为 true 时把隐藏项（以 . 开头的）也列出来，默认不列' },
+      },
+      required: [],
+    },
+    risk: 'low',
+    timeout_ms: 10000,
+    handler: async (args) => {
+      const want = String((args && args.path) || '').trim();
+      let abs;
+      try { abs = guard.resolveInside(WORKSPACE, want || '.'); } catch (e) { return { ok: false, text: e.message }; }
+      let st;
+      try { st = fs.statSync(abs); } catch (e) {
+        if (e.code === 'ENOENT') return { ok: false, text: '没有这个目录：' + (want || abs) };
+        return { ok: false, text: '看不了：' + String(e.message || e) };
+      }
+      if (!st.isDirectory()) return { ok: false, text: '那是个文件，不是目录。要看内容用 read_file：' + (want || abs) };
+      let names;
+      try { names = fs.readdirSync(abs); } catch (e) { return { ok: false, text: '打不开这个目录：' + String(e.message || e) }; }
+      const showAll = !!(args && args.all);
+      const dirs = [];
+      const files = [];
+      for (const n of names) {
+        if (!showAll && n.charAt(0) === '.') continue;
+        let s = null;
+        try { s = fs.lstatSync(path.join(abs, n)); } catch (e) { /* 读不到属性就只给名字 */ }
+        if (s && s.isDirectory()) dirs.push(n + '/');
+        else files.push(n + (s ? '  ' + (s.size < 1024 ? s.size + 'B' : Math.round(s.size / 1024) + 'KB') : ''));
+      }
+      dirs.sort();
+      files.sort();
+      const MAX = 200;
+      const total = dirs.length + files.length;
+      if (!total) return { ok: true, text: '目录是空的：' + abs };
+      const shown = dirs.concat(files).slice(0, MAX);
+      return {
+        ok: true,
+        text: '目录：' + abs + '（共 ' + total + ' 项：' + dirs.length + ' 个文件夹、' + files.length + ' 个文件）\n\n' +
+          shown.join('\n') +
+          (total > MAX ? '\n\n（还有 ' + (total - MAX) + ' 项没列 —— 太多了，想细看哪部分就把路径指窄一点）' : ''),
+      };
+    },
+  },
+
   {
     name: 'write_file',
     description:
@@ -393,6 +452,71 @@ const TOOLS = [
     },
   },
 
+
+  /* ------------------------------------------------------------ 精确改一处
+   * 为什么非要有它：改一行也得走 write_file 整份重写时，她要么被输出长度掐断、
+   * 要么把别处顺手改坏，覆盖老文件还要弹窗问老大 —— 于是"改个配置"经常退化成
+   * "你能告诉我该改哪儿吗"。精确替换把这三件事一起解决掉。
+   * 不弹窗：它动的是**已经指名的那一小段**，比整份覆盖安全得多（覆盖才问）。 */
+  {
+    name: 'edit_file',
+    description:
+      '把文件里的一小段原文换成另一段 —— 只动指定的那点，别处一个字都不碰。' +
+      '改配置项、改一行代码、修错字就用它，**不要用 write_file 把整个文件重写一遍**。' +
+      'old_string 必须跟文件里的原文**一字不差**（空格、缩进、标点都算），而且在文件里只能出现一次；' +
+      '找不到、或者出现多次，都会失败 —— 那就多带几行上下文，让它唯一。' +
+      '动手前先用 read_file 看一眼原文。',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: '要改哪个文件' },
+        old_string: { type: 'string', description: '要被换掉的原文：一字不差，且在文件里唯一' },
+        new_string: { type: 'string', description: '换成什么。空字符串 = 把这段删掉' },
+        replace_all: { type: 'boolean', description: '为 true 时把所有出现的地方都换掉（默认要求唯一，更安全）' },
+      },
+      required: ['path', 'old_string', 'new_string'],
+    },
+    risk: 'medium',
+    timeout_ms: 10000,
+    handler: async (args) => {
+      let abs;
+      try { abs = guard.resolveInside(WORKSPACE, args && args.path); } catch (e) { return { ok: false, text: e.message }; }
+      const oldS = String((args && args.old_string) === undefined ? '' : args.old_string);
+      const newS = String((args && args.new_string) === undefined ? '' : args.new_string);
+      if (!oldS) return { ok: false, text: 'old_string 不能是空的 —— 得把要换掉的那段原文写出来。' };
+      if (oldS === newS) return { ok: false, text: 'old_string 和 new_string 一模一样，这等于没改。' };
+      let t;
+      try {
+        const st = fs.statSync(abs);
+        if (st.isDirectory()) return { ok: false, text: '那是个目录，不是文件。' };
+        if (st.size > 512 * 1024) return { ok: false, text: '这个文件 ' + Math.round(st.size / 1024) + 'KB，太大了，改不动（只处理 512KB 以内的）。' };
+        t = fs.readFileSync(abs, 'utf8');
+      } catch (e) {
+        if (e.code === 'ENOENT') return { ok: false, text: '没有这个文件：' + args.path + '（要新建一个就用 write_file）' };
+        return { ok: false, text: '读不了：' + String(e.message || e) };
+      }
+      const all = !!(args && args.replace_all);
+      const hit = t.split(oldS).length - 1;
+      if (!hit) {
+        return { ok: false, text: '文件里找不到这段原文 —— 差一个字都算找不到（空格、缩进、换行也算）。先用 read_file 看一眼真正的那几行，照抄再来。' };
+      }
+      if (hit > 1 && !all) {
+        return { ok: false, text: '这段原文在文件里出现了 ' + hit + ' 次，我不敢猜要改哪一处。多带几行上下文让它唯一，或者传 replace_all:true 全都换。' };
+      }
+      let out;
+      if (all) {
+        out = t.split(oldS).join(newS);
+      } else {
+        const i = t.indexOf(oldS);
+        out = t.slice(0, i) + newS + t.slice(i + oldS.length);
+      }
+      try { fs.writeFileSync(abs, out, 'utf8'); } catch (e) { return { ok: false, text: '写不回去：' + String(e.message || e) }; }
+      return {
+        ok: true,
+        text: '已改：' + args.path + '（替换 ' + (all ? hit : 1) + ' 处，' + t.length + ' → ' + out.length + ' 字，别处没动）',
+      };
+    },
+  },
 
   /* ------------------------------------------------------------ 截屏 / 看图
    * 这两个工具的 description 里有一句必须留着：

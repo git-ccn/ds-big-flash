@@ -14,7 +14,7 @@
 
 const {
   app, BrowserWindow, ipcMain, Menu, Tray, nativeImage, screen, shell, dialog, globalShortcut,
-  desktopCapturer, powerMonitor,
+  desktopCapturer, powerMonitor, session,
 } = require('electron');
 const fs = require('fs');
 const path = require('path');
@@ -43,8 +43,22 @@ const agentShot = require('./agent/shot');
 const agentVision = require('./agent/vision');
 /* 说话：Edge 的朗读接口合成 mp3（见 voice.js 文件头）。纯 node，不碰 electron */
 const voice = require('./voice');
+/* 语音输入的唤醒词：开头叫了「大肥鱼」才算在跟她说话（见 wake.js 文件头） */
+const wake = require('./wake');
 /* 退出保存时内存和磁盘怎么合并 —— 老大踩过的「填了 key 关掉再开又没了」，见该文件头 */
 const cfgSave = require('./cfg-save');
+/* 窗口看门狗：「她不见了，可进程还在跑」的自愈，原理见 win-guard.js 文件头。
+   这里先建实例、后启动（whenReady 里 start）—— 里面的取值全是惰性的
+   （getWin / getAreas / getPin 都是闭包），真正第一次读是在 tick 之后，
+   那时 app ready 和 cfg 都已经就位，不会踩到 TDZ 或者 screen 未就绪。 */
+const winGuard = require('./win-guard').createGuard({
+  getWin: () => win,
+  recreate: () => { if (!win || win.isDestroyed()) createWindow(); },
+  getAreas: () => screen.getAllDisplays().map((d) => d.workArea),
+  getHome: () => screen.getPrimaryDisplay().workArea,
+  getPin: () => !!cfg.alwaysOnTop,
+  log: (m) => guardLog(m),
+});
 
 
 /* 有些环境会带 ELECTRON_RUN_AS_NODE=1，那会让 electron.exe 退化成普通 node，
@@ -90,6 +104,9 @@ const LAYER_DIR = path.join(__dirname, 'layer');
 const SMOKE = process.argv.includes('--smoke');      // --smoke：自检模式，跑完自动退出
 const DIAG = process.argv.includes('--diag');       // --diag：拖动链路诊断
 const PROBE = process.argv.includes('--bubble-probe');  // --bubble-probe：头顶气泡专项自检
+/* --asr-probe：语音监听专项自检。会真的打开麦克风（系统会亮灯），
+   因为「隐藏窗口里能不能录音」这件事只有真开一次才知道。 */
+const ASR_PROBE = process.argv.includes('--asr-probe');
 const MOOD_PROBE = process.argv.includes('--mood-probe'); // --mood-probe：表情散场专项自检
 const IDLE_PROBE = process.argv.includes('--idle-probe'); // --idle-probe：闲置演出专项自检
 const MOTION_PROBE = process.argv.includes('--motion-probe'); // --motion-probe：动画时钟专项自检
@@ -113,6 +130,10 @@ const DEFAULT_CFG = {
   voiceProvider: 'edge',
   voiceName: 'zh-CN-XiaoxiaoNeural',
   voiceRate: '0%',
+  /* 语音监听：麦克风常开，只有开口叫「大肥鱼」的那句才进对话（见 wake.js）。
+     默认关 —— 常开麦克风是老大自己按下的开关，不该一装上就亮着。
+     落盘是刻意的：关掉程序再打开，他上次的选择还在。 */
+  voiceListen: false,
   /* 火山引擎凭据 —— 只在 voiceProvider='volcano' 时才看。两套填法，填一套就行：
      · 新版控制台 / 方舟 Agent Plan：只填 volcanoApiKey（就这一项）
      · 旧版控制台：volcanoAppId + volcanoToken
@@ -210,6 +231,17 @@ function startServer() {
       catch (e) { res.writeHead(400); return res.end('bad url'); }
       if (rel === '/' || rel === '') rel = '/index.html';
 
+      /* %00 洞：decodeURIComponent 会把 a%00.html 解成带空字节的路径，path.resolve
+         之后仍然通过了下面的 startsWith 前缀检查，而 fs.readFile 对含空字节的路径
+         是**同步抛** ERR_INVALID_ARG_VALUE —— 这一抛落在 http 回调里，main 进程又没有
+         uncaughtException 兜底，于是一个 GET 就能把她整个进程崩掉（连带内存里已解密的
+         Key 一起没）。现在只绑 127.0.0.1 是本机 DoS；放开局域网给手机用之后，
+         就是同网段任何人一个 GET 可打。 */
+      if (rel.indexOf(String.fromCharCode(0)) !== -1) {
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end('bad url');
+      }
+
       /* 合成出来的 mp3 只在内存里（见 voice.js）。这里按 id 吐给页面，
          页面用 <audio src="/__voice/xxx.mp3"> 播 —— 同源，AnalyserNode 才拿得到波形。 */
       if (rel.startsWith('/__voice/')) { voice.route(req, res, rel); return; }
@@ -256,6 +288,20 @@ function boundsVisible(b) {
     const a = d.workArea;
     return b.x < a.x + a.width && b.x + b.width > a.x && b.y < a.y + a.height && b.y + b.height > a.y;
   });
+}
+
+/* 看门狗的日志。打包版没有控制台，「她刚才到底怎么不见的」只能靠这份文件回答。
+   和 mcp.log 放同一个 userData 目录，翻起来顺手；超过 512KB 就轮成 .1 一份，
+   免得挂机一星期长成几百兆。 */
+function guardLog(msg) {
+  try { console.log('[guard] ' + msg); } catch (e) { /* 没有控制台就算了 */ }
+  try {
+    const f = path.join(app.getPath('userData'), 'win-guard.log');
+    try {
+      if (fs.statSync(f).size > 512 * 1024) fs.renameSync(f, f + '.1');
+    } catch (e) { /* 文件还不存在 = 第一次写，正常 */ }
+    fs.appendFileSync(f, new Date().toISOString() + '  ' + msg + '\n', 'utf8');
+  } catch (e) { /* 写日志失败绝不能反过来把看门狗搞挂 */ }
 }
 
 function createWindow() {
@@ -311,6 +357,8 @@ function createWindow() {
   });
 
   win.on('closed', () => { win = null; });
+  /* 崩溃 / 被藏 / 位置丢失都要留痕，并且能自己回来 —— 见 win-guard.js */
+  winGuard.attach(win);
 }
 
 /* ------------------------------------------------------------ 窗口尺寸 */
@@ -825,6 +873,7 @@ function bubbleFadeTry() {
    根本不会有声音，那种情况必须维持原来的「按字数停留」，不能为一句哑巴话干等。 */
 function voiceStarted() {
   voicePlaying = true;
+  asrPause();                        // 别把自己的声音听成老大说话
   if (voiceWatchdog) { clearTimeout(voiceWatchdog); voiceWatchdog = null; }
   voiceWatchdog = setTimeout(() => {
     voiceWatchdog = null;
@@ -836,6 +885,9 @@ function voiceStarted() {
 /* 页面报「声音没了」（自然播完 / 播不了 / 被顶掉） */
 function voiceEnded() {
   voicePlaying = false;
+  /* 声音落地再把耳朵打开：留 300ms 给尾音散干净。
+     混响还没消就开听，会把半句回声录进去。 */
+  setTimeout(() => { try { asrResume(); } catch (e) { /* 窗口已经没了 */ } }, 300);
   if (voiceWatchdog) { clearTimeout(voiceWatchdog); voiceWatchdog = null; }
   if (!voiceWaitVoice) return;               // 气泡本来就没在等，别多事
   voiceWaitVoice = false;
@@ -983,6 +1035,150 @@ function sayHide() {
 function sayToggle() {
   if (sayWin && !sayWin.isDestroyed() && sayWin.isVisible()) sayHide();
   else sayOpen();
+}
+
+/* ---------------------------------------------------- 常驻语音监听
+ *
+ * 老大要的不是「按一下说一句」，是「一直听着，叫了名字才理我」：
+ * 麦克风常开 → 自动断句（在 asr.html 里做）→ MiMo 识别 → 只认开头那句「大肥鱼」。
+ *
+ * 三个地方的分工，别混：
+ *   asr.html  只碰麦克风：碰不到 key，也碰不到对话（2×2、屏幕外、永不 show）
+ *   主进程     识别 + 判唤醒词 + 决定这句话进不进对话（key 只留在这一层）
+ *   输入条     只剩打字，跟语音彻底没关系了
+ */
+let asrWin = null;
+let asrReady = false;
+let asrQueue = [];             // 待识别的音频段（老大一句接一句时排队）
+let asrLastStats = null;       // 最近一次状态取样（--asr-probe 用）
+let asrPumping = false;
+const ASR_QUEUE_MAX = 4;       // 积压超过这个就丢最旧的：宁可漏一句，别让回答越拖越晚
+
+function createAsrWin() {
+  if (asrWin && !asrWin.isDestroyed()) return asrWin;
+  /* 2×2、贴在工作区右下角、透明度 1%、不抢焦点、不进任务栏。
+     为什么不是 show:false —— 实测：show:false 的窗口会被 Chromium 判定成
+     「没人看」，渲染进程整个回收掉（Render frame was disposed），
+     于是麦克风开了两秒就没了。它必须**真的被显示**，只是看不见。 */
+  const wa = screen.getPrimaryDisplay().workArea;
+  asrWin = new BrowserWindow({
+    width: 2, height: 2,
+    x: wa.x + wa.width - 2, y: wa.y + wa.height - 2,
+    show: true, opacity: 0.01,
+    frame: false, skipTaskbar: true, focusable: false,
+    resizable: false, movable: false, hasShadow: false,
+    title: '语音监听',
+    webPreferences: {
+      preload: path.join(__dirname, 'asr-preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      /* 不关这一项，窗口一旦不被聚焦，timer 会被压到 1 次/秒 */
+      backgroundThrottling: false,
+      /* 这个窗口没有用户点过任何东西就要开麦克风。默认的 autoplay 策略会把
+         AudioContext 判成「需要手势」，resume() 在这种状态下不一定干净。 */
+      autoplayPolicy: 'no-user-gesture-required',
+    },
+  });
+  asrWin.setMenuBarVisibility(false);
+  asrWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  asrReady = false;
+  asrWin.webContents.on('did-finish-load', () => {
+    asrReady = true;
+    if (cfg.voiceListen) asrCmd('on');
+  });
+  /* 这几条平时不出声，出事时是唯一的线索：
+     「她听不见了」多半就是这几种之一，光看日志比猜快。 */
+  /* 渲染进程一崩，页面里所有 console.log 都跟着没了 —— 所以必须转发到主进程侧，
+     否则崩在哪一步只能靠猜。平时这些点不出声（下面 asr.html 里的打点是临时的）。 */
+  asrWin.webContents.on('console-message', (_e, level, msg) => {
+    console.log('[asr:page] ' + msg);
+  });
+  asrWin.webContents.on('render-process-gone', (_e, d) => {
+    console.log('[asr] 渲染进程没了：' + JSON.stringify(d || {}));
+  });
+  asrWin.webContents.on('did-fail-load', (_e, code, desc) => {
+    console.log('[asr] 页面没加载成：' + code + ' / ' + desc);
+  });
+  asrWin.on('closed', () => { asrWin = null; asrReady = false; console.log('[asr] 监听窗口被关掉了'); });
+  asrWin.loadURL('http://127.0.0.1:' + port + '/__layer/asr.html');
+  return asrWin;
+}
+
+function asrCmd(cmd) {
+  if (!asrWin || asrWin.isDestroyed() || !asrReady) return;
+  asrWin.webContents.send('asr:cmd', { cmd: cmd });
+}
+
+/* 她开口的时候先别听。麦克风会把她的声音收回来再识别一遍：
+   多花一次钱是小事，台词里正好念到「大肥鱼」时自己把自己叫醒才是真麻烦。 */
+function asrPause() { if (cfg.voiceListen) asrCmd('pause'); }
+function asrResume() {
+  if (!cfg.voiceListen) return;
+  if (voicePlaying) return;         // 又开口了，继续别听
+  asrCmd('resume');
+}
+
+function setVoiceListen(on) {
+  cfg.voiceListen = !!on;
+  saveCfg({ voiceListen: cfg.voiceListen });
+  refreshTray();
+  if (!cfg.voiceListen) {
+    asrQueue = [];
+    asrCmd('off');
+    return;
+  }
+  if (!mimoKeysReady()) {
+    console.log('[asr] 开了语音监听，但 MiMo 的 key 是空的 —— 识别不了');
+    voiceSay('我倒是想听，可 MiMo 的 key 还没填，我听不懂你在说什么。');
+    return;
+  }
+  createAsrWin();
+  asrCmd('on');
+  voiceSay('好，我听着呢。叫我先说大肥鱼。');
+}
+
+/* 一段一段地处理，别并发：两段同时打上去，回来的顺序就乱了 */
+async function pumpAsr() {
+  if (asrPumping) return;
+  asrPumping = true;
+  try {
+    while (asrQueue.length) {
+      const b64 = asrQueue.shift();
+      try { await handleAsrChunk(b64); } catch (e) {
+        console.log('[asr] 这一段没处理成：' + ((e && e.message) || e));
+      }
+    }
+  } finally {
+    asrPumping = false;
+  }
+}
+
+async function handleAsrChunk(b64) {
+  if (!cfg.voiceListen) return;
+  if (!mimoKeysReady()) return;
+
+  const t0 = Date.now();
+  let text = '';
+  try {
+    text = await voice.mimoAsr(b64, { apiKey: cfg.mimoApiKey, format: 'wav', language: 'auto' });
+  } catch (e) {
+    console.log('[asr] 识别失败：' + ((e && e.message) || e));
+    return;
+  }
+
+  const r = wake.stripWake(text);
+  if (!r.hit) {
+    /* 没叫名字的一律不进对话。留这行日志是为了排查：
+       她说「没反应」的时候，能看出到底是没听见、还是听见了但没叫名字。 */
+    if (r.rest) console.log('[asr] 没叫名字，略过（' + (Date.now() - t0) + 'ms）：' + r.rest.slice(0, 40));
+    return;
+  }
+
+  const said = r.rest.trim();
+  if (!said) { voiceSay('嗯？'); return; }   // 只喊了一声名字
+  touchActivity(true);
+  console.log('[asr] 叫我了：' + said.slice(0, 60));
+  await doChatSend(said);
 }
 
 function repositionSay() {
@@ -2551,14 +2747,20 @@ async function agentTurn(o) {
            光靠 toolProtocol 里那条「他说的图八成就在屏幕上」说服不了她：实测（2026-11）
            两句都止步于反问「图在哪儿 / 要不要我截屏」，一个工具都没调 —— 反问回去这一轮就断了。
            这句只在匹配到图/截图/屏幕这类说法时才返回，平时是空串，见 deepseek.js 的 seeHint()。 */
-        const seeNow = dsai.seeHint((() => {
+        /* 最后一条老大说的话：seeHint 和 deliverHint 都吃它，只取一次 */
+        const lastUserText = (() => {
           for (let i = history.length - 1; i >= 0; i--) {
             const h = history[i];
             if (h && h.role === 'user' && typeof h.content === 'string') return h.content;
           }
           return '';
-        })());
-        return base + sw + (mem ? mem.promptBlock() : '') + pp + seeNow;
+        })();
+        const seeNow = dsai.seeHint(lastUserText);
+        /* 「给我个链接 / 整理一份清单」= 他要一份**能拿走的东西**，不是要一段话。
+           提示词里那条规则（toolProtocol 的「== 东西放哪儿」）是通则，实测光有通则她
+           照样把内容念在气泡里 —— 这里补一句当轮的事实，跟 seeHint 是同一套办法。 */
+        const deliverNow = dsai.deliverHint(lastUserText);
+        return base + sw + (mem ? mem.promptBlock() : '') + pp + seeNow + deliverNow;
       })(),
       history: history,
       approve: askApprove,
@@ -2568,12 +2770,19 @@ async function agentTurn(o) {
           /* 播报的是**真实动作**：工具名 + 参数里抠出来的对象（main.js / npm test / 搜索词）。
              以前这里是写死的「我去跑一下…」，没有信息量 —— 而且前端压根没接 note 字段，
              那几句话一个字都没显示过。 */
+          /* 每个工具调用留一行日志。以前这条链路上**一处日志都没有** ——
+             「她说做了但没做」翻车时，控制台什么都看不到，只能靠猜。
+             有了这一行才能分清是「压根没调」还是「调了但失败」。 */
+          console.log('[tool] → ' + p.name + ' ' + String(p.args || '').slice(0, 200));
           actNow = actionLine.actLine(p.name, p.args);
           actAt = Date.now();
+
           sayNote(actNow.text + '…');
           bubbleAct(actNow.text);
         } else if (kind === 'tool:done') {
+          console.log('[tool] ← ' + p.name + ' ' + (p.ok ? 'ok' : 'FAIL') + ' ' + String(p.text || '').slice(0, 200));
           const quick = actAt > 0 && Date.now() - actAt < 500;
+
           if (!p.ok) {
             /* 失败不嫌吵：哪怕只花了 30ms，也得让老大知道这一步没成 */
             const s = (actNow && actNow.fail) || '这一步没成';
@@ -2751,15 +2960,20 @@ function sendCmd(name, arg) {
 }
 
 function toggleShow() {
-  if (!win) return;
-  if (win.isVisible()) win.hide();
-  else { win.showInactive(); }
+  /* 窗口对象要是已经没了（被系统收掉 / 渲染崩溃后销毁），托盘这一下就是唯一的
+     救命入口。以前这里直接 return —— 于是进程还在跑、点托盘却什么也不发生，
+     看上去就是「她消失了，但还在运行」。 */
+  if (!win || win.isDestroyed()) { winGuard.revive('tray-toggle'); refreshTray(); return; }
+  if (win.isVisible()) { winGuard.markManualHide(true); win.hide(); }
+  else { winGuard.markManualHide(false); win.showInactive(); }
   refreshTray();
 }
 
 function showWin() {
-  if (!win) return;
+  if (!win || win.isDestroyed()) { winGuard.revive('showWin'); return; }
   if (!win.isVisible()) win.showInactive();
+  /* 老大（或菜单）明确要她出来，那就不是"自己收的"，看门狗可以接管 */
+  winGuard.markManualHide(false);
   win.setIgnoreMouseEvents(false);
 }
 
@@ -2885,6 +3099,7 @@ function voiceMenuItems() {
   return [
     { type: 'separator' },
     { label: '会说话（语音合成）', type: 'checkbox', checked: cfg.voice !== false, click: (mi) => setVoiceOn(mi.checked) },
+    { label: '语音监听（叫「大肥鱼」才理你）', type: 'checkbox', checked: !!cfg.voiceListen, click: (mi) => setVoiceListen(mi.checked) },
     {
       label: '声音来源',
       submenu: [
@@ -3437,6 +3652,31 @@ ipcMain.on('bubble:eos', (_e, len) => {
 ipcMain.on('desktop:say-open', () => { touchActivity(true); sayToggle(); });
 ipcMain.on('say:close', () => sayHide());
 
+/* ---------------------------------------------------- 语音监听 IPC
+ * 页面只负责「录 + 断句 + 打包」，识别和判唤醒词都在这一层做：
+ * key 在 config.json 里，下发给页面就等于把 key 给了页面。 */
+ipcMain.on('asr:ready', () => {
+  asrReady = true;
+  if (cfg.voiceListen) asrCmd('on');
+});
+
+ipcMain.on('asr:state', (_e, st) => {
+  const s = st || {};
+  if (s.kind === 'stats') { asrLastStats = s; return; }   // 探针取样，不刷日志
+  if (s.error) console.log('[asr] ' + s.error);
+  else if (s.ok && s.sr) console.log('[asr] 麦克风开起来了：' + s.sr + 'Hz，每块 ' + Math.round(s.blockMs || 0) + 'ms');
+});
+
+ipcMain.on('asr:chunk', (_e, p) => {
+  if (!cfg.voiceListen) return;
+  const b64 = String((p && p.data) || '').trim();
+  if (!b64) return;
+  if (asrQueue.length >= ASR_QUEUE_MAX) asrQueue.shift();
+  asrQueue.push(b64);
+  pumpAsr();
+});
+
+
 ipcMain.handle('say:submit', async (_e, text) => {
   const t = String(text || '').trim();
   if (!t) return { ok: false, reason: 'empty' };
@@ -3452,7 +3692,7 @@ ipcMain.handle('say:submit', async (_e, text) => {
 
 /* --------------------------------------------------------------- 启动 */
 // 自检模式跳过单实例锁，否则你开着桌面版时就测不了
-  const hasLock = (SMOKE || DIAG || PROBE || MOOD_PROBE || IDLE_PROBE || MOTION_PROBE || POSE_PROBE || PROACTIVE_PROBE) ? true : app.requestSingleInstanceLock();
+  const hasLock = (SMOKE || DIAG || PROBE || ASR_PROBE || MOOD_PROBE || IDLE_PROBE || MOTION_PROBE || POSE_PROBE || PROACTIVE_PROBE) ? true : app.requestSingleInstanceLock();
 if (!hasLock) {
   app.exit(0);
 } else {
@@ -3461,6 +3701,16 @@ if (!hasLock) {
   app.whenReady().then(async () => {
     app.setAppUserModelId('com.ds.whale.desktop');
     loadCfg();
+
+    /* 麦克风：输入条的「按住说话」要用 getUserMedia。Chromium 默认把请求挡回来，
+       页面那边只会看到 NotAllowedError，而且看不出为什么 —— 这里显式放行。
+       只放音频这一类，摄像头 / 通知 / 定位一律拒。 */
+    try {
+      const allow = (p) => /^(media|audioCapture|microphone)$/i.test(String(p == null ? '' : p));
+      session.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => cb(allow(permission)));
+      /* 有的版本走的是同步检查这条，两条都挂上才稳 */
+      session.defaultSession.setPermissionCheckHandler((_wc, permission) => allow(permission));
+    } catch (e) { console.log('[say] 麦克风权限钩子没挂上：' + ((e && e.message) || e)); }
 
     /* ---- 长期记忆：读回来 ----
      * 存 userData 而不是程序目录：打包成 exe 后程序目录可能不可写（装在 Program Files 里
@@ -3481,6 +3731,8 @@ if (!hasLock) {
     /* 兜底：万一哪天多出别的退出路径（系统关机、强制退出、任务管理器之外的正常 quit），
      * 至少把内存里的东西同步写下去。压缩来不及做，但"存大的"也比"什么都没有"强。 */
     app.on('before-quit', () => {
+      /* 真退出时先告诉看门狗松手，否则它会把 close 拦下来（它拦的是"意外关闭"） */
+      winGuard.setQuitting(true);
       if (mem && mem.dirty) { try { mem.saveSync(); } catch (e) { /* 要退了，认了 */ } }
     });
 
@@ -3564,15 +3816,26 @@ if (!hasLock) {
       return agentVision.ask({ filePath, question, key: k.key });
     });
 
+    /* MCP 出事要留痕：打包版没有控制台，「web_search 悄悄回落成抓 bing」这件事
+       在老大那儿的表现是「她又查不到了」，而开发这边一点声音都没有。
+       所以除了 console，再往 userData 里落一份，下次怀疑直接翻文件。 */
+    const logMcp = (msg) => {
+      console.log(msg);
+      try {
+        fs.appendFileSync(path.join(app.getPath('userData'), 'mcp.log'),
+          new Date().toISOString() + '  ' + msg + '\n', 'utf8');
+      } catch (e) { /* 记日志失败不能反过来把启动搞挂 */ }
+    };
+
     /* MCP server 起在**别的进程**里，工具描述由它们自己声明。
        不 await：一个配坏的 server 有自己的超时，不该让它拖住整个启动。
        起来之后工具才进表 —— 在那之前模型只是少看见几个工具。 */
     agentMcp.boot({
       reservedNames: agentTools.TOOLS.map((t) => t.name),
       register: agentTools.registerDynamic,
-      onLog: (m) => console.log(m),
+      onLog: logMcp,
     }).then((hub) => {
-      if (!hub) return;
+      if (!hub) { logMcp('[mcp] 没起来，web_search 走内置的 bing/ddg'); return; }
       /* 退出时把 MCP 子进程收掉。不能只指望"父进程没了、stdin 就 EOF、子进程自己退" ——
          那是子进程自觉，换了实现就不一定。实测 my-websearch 确实会自己退，
          但这里不能把清理寄托在别人的实现上。 */
@@ -3582,13 +3845,27 @@ if (!hasLock) {
          找不到 search（server 换了实现、或者根本没连上）就什么都不做，
          内置的 bing/ddg 兜底照旧。 */
       const st = hub.tools.find((t) => t && t.mcp && t.mcp.tool === 'search');
-      if (!st) return;
+      if (!st) { logMcp('[mcp] 连上了但没有 search 工具，web_search 继续走内置 bing'); return; }
+      /* 预热：第一次走 MCP 的搜索要 7~8 秒。慢的不是"搜"，是 MCP 那头的模块
+         加载 / 引擎握手 / TLS 首次建连 —— 实测把预热换成单引擎也一样 6.7 秒，
+         而第一次之后只要 1~2 秒。所以趁老大还没开口，先空跑一次把冷路径走掉。
+         不 await（不能拖住启动），失败也无所谓。 */
+      let warmup = st.handler({ query: '预热', limit: 1 }).catch(() => {});
+
       agentTools.setSearchBackend(async (a) => {
+        /* 预热还没跑完就先等它。不等的话两次 tools/call 会在同一条 stdio 通道上
+           排队，实测并发反而更慢（预热中搜索 10.3 秒，预热完再搜 1.3 秒）。
+           只有「开机后马上开口」这一种情况会撞上，等它最多几秒。 */
+        if (warmup) {
+          const w = warmup;
+          warmup = null;
+          try { await w; } catch (e) { /* 预热失败不影响本次搜索 */ }
+        }
         const r = await st.handler({ query: a.query, limit: a.limit });
         return { ok: !!(r && r.ok), text: String((r && r.text) || '') };
       });
-      console.log('[mcp] web_search 已改用 MCP 的 search 作后端');
-    }).catch((e) => console.log('[mcp] 启动失败（不影响其它功能）：' + String((e && e.message) || e)));
+      logMcp('[mcp] web_search 已改用 MCP 的 search 作后端（后台预热中）');
+    }).catch((e) => logMcp('[mcp] 启动失败（不影响其它功能）：' + String((e && e.message) || e)));
 
     if (!fs.existsSync(path.join(WEB_ROOT, 'index.html'))) {
       dialog.showErrorBox('找不到渲染层', [
@@ -3617,14 +3894,30 @@ if (!hasLock) {
     try { voice.warmup(); } catch (e) { /* 热身失败不影响任何事 */ }
 
     createWindow();
+    /* 看门狗：每 5 秒确认「她该在的地方还有东西」。自检模式不起 —— 那些模式
+       自己会建窗、关窗、重启，掺一脚只会互相添乱，还让测试结果不可信。 */
+    if (!SMOKE && !DIAG && !PROBE && !MOOD_PROBE && !IDLE_PROBE && !MOTION_PROBE && !POSE_PROBE && !PROACTIVE_PROBE) {
+      winGuard.start();
+    }
     createBubbleWin();                      // 先建好藏着：第一次说话才不会丢开头几个字
     createSayWin();                         // 输入条也预建：唤出时不卡那一帧
+    /* 语音监听是老大自己在菜单里按开的：重启之后应该还是开着。
+       自检模式不碰麦克风（会亮灯，也会把一台机器的隐私面摊在测试里）。 */
+    if (cfg.voiceListen && !SMOKE && !PROBE) {
+      if (!mimoKeysReady()) {
+        cfg.voiceListen = false;
+        console.log('[asr] 上次开着语音监听，但 MiMo 的 key 是空的 —— 先关掉');
+      } else {
+        createAsrWin();
+      }
+    }
     touchActivity(true);                    // 开始数「多久没人理」；顺手给主动搭话定个起点
     if (!SMOKE && !DIAG && !PROBE && !MOOD_PROBE && !IDLE_PROBE && !MOTION_PROBE && !POSE_PROBE && !PROACTIVE_PROBE) buildTray();
     if (!SMOKE && !DIAG && !PROBE && !MOOD_PROBE && !MOTION_PROBE && !POSE_PROBE && !PROACTIVE_PROBE) registerSayHotkey();
     if (SMOKE) runSmoke();
     if (DIAG) runDiag();
     if (PROBE) runBubbleProbe();
+    if (ASR_PROBE) runAsrProbe();
     if (MOOD_PROBE) runMoodProbe();
     if (MOTION_PROBE) runMotionProbe();
     if (POSE_PROBE) runPoseProbe();
@@ -3640,6 +3933,66 @@ if (!hasLock) {
   });
 
   app.on('window-all-closed', () => { if (!SMOKE && !DIAG && !PROBE && !MOOD_PROBE && !MOTION_PROBE && !POSE_PROBE && !PROACTIVE_PROBE) return; app.exit(0); });
+}
+
+/* --asr-probe：语音监听专项自检
+ *
+ * 要回答的问题只有一个：**藏在屏幕外的那个窗口，到底能不能录到声音。**
+ * 这件事光看文档定不了 —— Electron 的隐藏窗口会被节流，AudioContext 有可能
+ * 一上来就是 suspended，而那时页面上什么都不会报，表现就是「开关开了，她没反应」。
+ * 所以这里真的开一次麦克风，把页面的计数掏出来看。
+ *
+ * 会亮麦克风灯。这是它跟别的 probe 的区别，跑之前心里有数。 */
+async function runAsrProbe() {
+  const out = [];
+  const ok = (name, cond, detail) => {
+    out.push((cond ? 'pass ' : 'FAIL ') + name + (detail ? '   [' + detail + ']' : ''));
+    if (!cond) process.exitCode = 1;
+  };
+  /* 取样走 IPC，不走 executeJavaScript。
+     原因：隐藏窗口上 executeJavaScript 会永远挂住（Render frame was disposed），
+     而页面自己 send 过来的状态是通的 —— 这条路是通的就得用这条路。 */
+  const read = async () => {
+    asrLastStats = null;
+    asrCmd('stats');
+    for (let i = 0; i < 30 && !asrLastStats; i++) await sleep(100);
+    return asrLastStats || { err: '页面 3 秒内没回状态（它可能已经不在了）' };
+  };
+
+  const aw = createAsrWin();
+  await new Promise((r) => {
+    if (aw.webContents.isLoading()) aw.webContents.once('did-finish-load', r);
+    else r();
+    setTimeout(r, 8000);
+  });
+
+  /* 绕开 cfg.voiceListen 直接下令：探针不该为了测一次去改老大的配置 */
+  asrReady = true;
+  asrCmd('on');
+  await sleep(1200);
+
+  const a = await read();
+  console.log('[asr-probe] 第一次取样：' + JSON.stringify(a));
+  await sleep(1600);
+  const b = await read();
+  console.log('[asr-probe] 第二次取样：' + JSON.stringify(b));
+
+  ok('页面把统计报出来了（__asrStats 可用）', !!b, a ? JSON.stringify(a) : 'null');
+  ok('麦克风开起来了（getUserMedia 成功）', !!b && b.running === true && !b.err, b && (b.err || 'ok'));
+  ok('AudioContext 没被挂起', !!b && b.ctxState === 'running', b && b.ctxState);
+  ok('音频回调真的在跑（不是开了就静止）',
+     !!a && !!b && b.blocks > a.blocks, 'blocks ' + (a && a.blocks) + ' → ' + (b && b.blocks));
+  ok('采样率拿得到', !!b && b.sr > 0, b && b.sr);
+  ok('门限算得出来（噪声底跟着环境走）',
+     !!b && b.gate > 0 && b.gate >= 0.01, b && ('gate=' + b.gate + ' noise=' + b.noise));
+  ok('这一小会儿收到的最大峰值（说话时应该明显 > 0.01）',
+     !!b && b.peakMax >= 0, b && ('peakMax=' + b.peakMax + '  lastPeak=' + b.lastPeak));
+
+  /* 换行用 fromCharCode：这个文件里别处也这么写，免得再被哪一层转义吃掉 */
+  console.log(String.fromCharCode(10) + out.join(String.fromCharCode(10)));
+  console.log(String.fromCharCode(10) + 'ASR PROBE DONE ' + out.filter((l) => l.startsWith('FAIL')).length + ' failed');
+  console.log('（统计：' + JSON.stringify(b) + '）');
+  app.exit(process.exitCode || 0);
 }
 
 /* --mood-probe：表情散场专项自检（不联网、不落盘）
@@ -4013,7 +4366,12 @@ async function runSmoke() {
         cfg.voiceProvider = pBefore;
         cfg.voiceName = nBefore;
         cfg.voice = vBefore;
-        const toVolcanoOk = seq[0].indexOf('volcano') > 0 && seq[0].indexOf('vv_uranus') > 0 && seq[0].indexOf('key false') > 0;
+        /* 原来这里写死要 'vv_uranus'，但老大换成复刻音色（S_l80ebQ7m2）之后
+           切到火山本来就该保留复刻音色，于是一直 FAIL —— 一条永远红的断言等于没有。
+           真正要钉的是：从 Edge 切过来时不能揣着 zh-CN-*Neural 去问火山（会 400）。 */
+        const toVolcanoOk = seq[0].indexOf('volcano') > 0
+          && seq[0].indexOf('Neural') < 0
+          && seq[0].indexOf('key false') > 0;
         const backOk = cfg.voiceProvider === pBefore && cfg.voiceName === nBefore;
         console.log('VOICECHECK ' + (toVolcanoOk && backOk ? 'OK' : 'FAIL')
           + ' ' + JSON.stringify({ before: pBefore + ' / ' + nBefore, keyNow: volcanoKeysReady(), seq }));
@@ -4223,6 +4581,52 @@ async function runBubbleProbe() {
      '条中心=' + Math.round(s1.x + s1.width / 2) + ' 身体中心=' + Math.round(wsb.x + (foot ? foot.cx : 0)));
   ok('输入条和气泡是两个窗口，不会互相顶掉',
      s1.x !== bubbleWin.getBounds().x || s1.y !== bubbleWin.getBounds().y);
+
+  /* 语音输入从输入条搬走之后，那边不该再留任何麦克风痕迹
+     （老大原话：「不要放到输入框，放到右键做一个开关」）。
+     这里把「搬干净了」也钉住 —— 留半个按钮在那儿，下次就该有人以为它还管用了。 */
+  const micUi = await sayWin.webContents.executeJavaScript(
+    '(function () {'
+    + ' return { has: !!document.getElementById("mic"),'
+    + '  hasVoice: typeof window.dsSay.voice === "function",'
+    + '  hasRec: typeof window.dsSay.recBusy === "function" };'
+    + '})()').catch((e) => ({ err: String((e && e.message) || e) }));
+  ok('输入条上已经没有麦克风按钮', !!micUi && micUi.has === false, JSON.stringify(micUi));
+  ok('输入条的桥里也没有识别入口了', !!micUi && micUi.hasVoice === false && micUi.hasRec === false);
+
+  /* 常驻监听窗口：起不起得来、桥通不通、AudioContext 在隐藏窗口里能不能用。
+     故意**不开麦克风**（会亮灯，自检不该碰设备）——
+     但 backgroundThrottling 那种坑只有在真窗口里才现形，所以窗口本身必须建一次。 */
+  const aw = createAsrWin();
+  await new Promise((r) => {
+    if (aw.webContents.isLoading()) aw.webContents.once('did-finish-load', r);
+    else r();
+    setTimeout(r, 5000);                     // 兜底：加载卡住也别把自检挂死
+  });
+  const asrUi = await aw.webContents.executeJavaScript(
+    '(function () {'
+    + ' return { has: typeof window.dsAsr === "object" && !!window.dsAsr,'
+    + '  chunk: typeof window.dsAsr.chunk === "function",'
+    + '  state: typeof window.dsAsr.state === "function",'
+    + '  on: typeof window.dsAsr.on === "function",'
+    + '  ctx: typeof (window.AudioContext || window.webkitAudioContext) === "function" };'
+    + '})()').catch((e) => ({ err: String((e && e.message) || e) }));
+  ok('监听窗口起得来（asr.html 加载了）', !!asrUi && asrUi.has === true, JSON.stringify(asrUi));
+  ok('监听窗口的桥三样都在（chunk / state / on）',
+     !!asrUi && asrUi.chunk === true && asrUi.state === true && asrUi.on === true);
+  ok('隐藏窗口里能用 AudioContext', !!asrUi && asrUi.ctx === true);
+
+  /* 唤醒词是这套东西的闸门：判松了她会插进每一场对话。纯函数，先在这儿验两条 */
+  const wk = wake.stripWake('大肥鱼，把这个错修了');
+  ok('唤醒词：「大肥鱼，…」剥得出正题', wk.hit === true && wk.rest === '把这个错修了', JSON.stringify(wk));
+  ok('唤醒词：名字在句中不算叫她', wake.stripWake('我跟你说大肥鱼刚才来过了').hit === false);
+
+  /* 只看策略，不开设备：真调 getUserMedia 会把麦克风点亮 */
+  const micPerm = await sayWin.webContents.executeJavaScript(
+    'navigator.permissions ? navigator.permissions.query({ name: "microphone" })'
+    + '.then(function (p) { return p.state; }).catch(function (e) { return "err:" + e.message; })'
+    + ' : Promise.resolve("no-api")').catch((e) => 'err:' + ((e && e.message) || e));
+  ok('麦克风没有被权限策略挡死', micPerm !== 'denied', String(micPerm));
 
   const emptyRes = await sayWin.webContents.executeJavaScript('window.dsSay.submit("   ")').catch(() => null);
   ok('空文本提交被挡回（不联网）',

@@ -162,6 +162,45 @@ npm start
 从托盘菜单进，切模型、清上下文、翻对话记录都在这儿 —— 右键那一格已经让给填 key 了。
 日常说话已经完全不走它了。
 
+#### 按住麦克风说话（语音输入）
+
+输入条最左边那个 🎤 是**按住说话**：按住、说一句、松手。松开那一刻它就发出去，
+中间没有「确认一下」那一步 —— 说错了就再说一遍「不是，我是说……」。
+
+| 环节 | 怎么做的 | 为什么 |
+| --- | --- | --- |
+| 录音 | `getUserMedia` + `ScriptProcessorNode` 拿原始 PCM | 要的是能自己编码的数据，不是压缩过的成品 |
+| 编码 | 重采样到 16k、峰值归一化、手写 44 字节 WAV 头 | Chromium 只会录 webm/opus，MiMo 只认 wav / mp3，项目里又没有 ffmpeg |
+| 识别 | 主进程拿 base64 调 MiMo `mimo-v2.5-asr` | key 在 config.json 里，不能下发到页面 |
+| 出口 | 文字填进输入框 → 直接 `submit()` | 一气呵成，不打断 |
+
+**为什么是 MiMo 识别**（2026-11 挨个试过）：
+
+| 方案 | 结论 |
+| --- | --- |
+| MiMo `mimo-v2.5-asr` | ✅ 现成的 `mimoApiKey` 直接能用；20 秒音频 1.59 秒回、逐字准确；¥0.5/小时 |
+| BreezeBlue | ❌ 没有 STT 端点（`/v1/speech-to-text` 实测 404，文档里也没这一页） |
+| 火山引擎 ASR | ⚠️ `X-Api-Key` 是同一个，但「语音识别」是**单独授权**的服务，得先去语音技术控制台开通；没开时报 `1022 requested grant not found` |
+| 本地 sherpa-onnx | 备选：零编译、中文 85MB 模型、CER 约 5~8%，代价是多带一个原生包和一份模型 |
+
+几个定死的细节：
+
+- **归一化**：按峰值放大到 0.92 满量程、最多 8 倍 —— 老大离麦克风远近差很多，
+  不归一下小声那句识别率会明显掉。
+- **静音 / 太短不发请求**：短于 320ms 或峰值低于 0.008 直接提示「没听到」，不白花一次钱。
+- **最长 60 秒**自动停，麦克风不会一直开着。
+- **录音期间不收起条子**：页面发 `say:rec` 告诉主进程，否则说到一半失焦窗口就没了。
+- **麦克风权限**：`session.setPermissionRequestHandler` 只放 `media` / `audioCapture`，
+  摄像头 / 通知 / 定位一律拒。
+- **识别放在主进程**：不是「顺手」，是因为 key 在 config.json 里 —— 拿给页面等于给了页面。
+
+> ⚠️ `layer/say.html` 里的 `resample` / `toWav` / `peakOf` 和 `probe-asr.js` 里那份是
+> **逐行一致的副本**（页面没法 require 那个文件）。改一边必须同步改另一边，
+> 否则探针会绿着报平安、页面里却是坏的 —— 那比没有探针更糟。
+
+想验证整条链路还通不通：`npm run voice-asr-probe`。它真合一段 wav、按页面那套编码、
+真发给 MiMo，最后告诉你逐字一致不一致（要花几分钱）。
+
 ### 3.2 Key 填在哪（第一次必看）
 
 1. 右键 → **DeepSeek key…**（托盘里也有同名一项）→ 屏幕中间弹出一张小卡片
@@ -1527,9 +1566,10 @@ npm run voice-breeze
 ├─ preload.js          宠物窗渲染层桥（contextIsolation，只暴露必要方法）
 ├─ voice.js            说话：Edge 朗读 / 火山引擎二选一 → mp3 + 内存缓存 + 本地 http 路由（纯 node）
 ├─ probe-voice.js      自检：火山那条通道（npm run voice-probe，要自己的 key）
+├─ probe-asr.js        自检：语音输入那条链（npm run voice-asr-probe，要 MiMo key，花几分钱）
 ├─ chat-preload.js     对话窗（已降级为设置）渲染层桥
 ├─ bubble-preload.js   头顶气泡窗渲染层桥（显示文字 + 报高度 + 报「打完了」）
-├─ say-preload.js      脚边输入条渲染层桥（提交 + 起草 / 收起）
+├─ say-preload.js      脚边输入条渲染层桥（提交 / 收起 / 按住说话那段 WAV 送去识别）
 ├─ mood-state.js       表情生命周期决策：该亮哪个、该摘哪个（纯函数，可单测）
 ├─ catalog.js          能力清单：把网页版的 51 样东西变成提示词 + 名字匹配（纯函数）
 ├─ idle.js             闲置演出：没人理时自己挑哪几件（纯函数，可单测）
@@ -1555,6 +1595,7 @@ npm run voice-breeze
 │  ├─ vision-e2e.js          **要花 key**：真截屏 + 真看图，换 key 或换模型后跑一次
 │  ├─ voice.test.js          语音单测：文本清洗 / 语速写法（不联网）
 │  ├─ voice-volcano.test.js  火山单测：假服务拍请求头 / 被切开的行 / 错误码（不联网）
+│  ├─ voice-asr.test.js      语音识别单测：请求体形状 / data: 前缀 / 两种 content（不联网）
 │  ├─ voice-breeze-stream.test.js  Breeze 流式单测：不等收完 / 不带 Content-Length /
 │  │                         分批到 / 收完转正 / 会话不泄漏（不联网）
 │  ├─ e2e-breeze-stream.js   **要花 key**：真窗口量端到端出声时间（npm run voice-breeze-e2e）

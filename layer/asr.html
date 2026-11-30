@@ -1,0 +1,367 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'">
+<title>asr</title>
+<style>
+  /* 这个窗口永远不给人看（1×1、藏在屏幕外、show:false），
+     但它必须有一个 <body>，否则脚本会因为没有 document.body 报错。 */
+  html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; }
+</style>
+</head>
+<body>
+<script>
+/* DS鲸鱼娘 · 常驻听写
+ *
+ * 老大要的是「一直听着，叫了名字才理我」。所以这个窗口只做三件事：
+ *   1. 把麦克风开着（一直开着，不是按一下开一下）
+ *   2. 判断一句话什么时候说完（静音 700ms 就算说完）—— 切出一段一段的
+ *   3. 编成 16k 单声道 WAV 交给主进程
+ *
+ * 识别、判唤醒词、送进对话，全在主进程。这里碰不到 key，也碰不到对话。
+ *
+ * 两个「为什么」：
+ * · 为什么自己断句而不用 MediaRecorder：MediaRecorder 只能录 webm/opus，
+ *   MiMo 只认 wav / mp3，项目里又没有 ffmpeg。而且它不知道「这句说完了」，
+ *   一直录下去会得到一段十分钟的音频。
+ * · 为什么是 ScriptProcessor（已废弃）：AudioWorklet 要单独一个模块文件，
+ *   跨域加载在自定义协议下容易翻车。ScriptProcessor 是同步回调、老而稳，
+ *   这个量级（每 85ms 一次 4096 样本）扛得住。
+ */
+(() => {
+  'use strict';
+
+  const S = window.dsAsr || {};
+
+  /* ---------------- 断句参数 ----------------
+     这几个数字直接决定「她灵不灵」，调之前先想清楚代价：
+     · SILENCE_MS 调小 → 反应快，但老大句中喘口气就被劈成两半，后半句白说
+     · SILENCE_MS 调大 → 断得准，但松手到她出声的延迟肉眼可见
+     · MIN_SPEECH_MS 调小 → 能接住「嗯」「好」这种一个字的回答（值钱）
+     · GATE_MIN 调小 → 远处的说话也能听见；调大 → 空调声不被当成人声 */
+  const PREROLL_MS = 400;        // 判定「开始说话」之前先留着的尾巴：不然首字会被吃掉
+  const SILENCE_MS = 700;        // 说完之后安静这么久 = 一句结束
+  const MIN_SPEECH_MS = 380;     // 短于这个当咳嗽 / 碰桌子，不送识别（省钱）
+  const MAX_UTTER_MS = 14000;    // 一句最长 14 秒，超了先切一段送出去
+  const GATE_MIN = 0.010;        // 绝对门限（16bit 满量程 = 1.0）
+  const GATE_K = 3.0;            // 相对门限：要比环境噪声高这么多倍
+
+  let running = false;           // 麦克风开着吗
+  let paused = false;            // 她在说话 → 先别听（不然会把自己的声音当成老大说话）
+  let stream = null, ctx = null, src = null, node = null, mute = null;
+  let sr = 48000;
+  let blockMs = 85;              // 每次回调覆盖多少毫秒（按真实采样率算出来）
+
+  let noise = 0.004;             // 环境噪声底，慢速跟踪
+  let inSpeech = false;
+  let pre = [];                  // 待命时保留的最近几块（预卷）
+  let buf = [];                  // 当前这句话的块
+  let silentMs = 0;
+  let utterMs = 0;               // 当前这句已经有多长
+
+  /* 诊断用计数。老大说「她听不见」的时候，靠这几个数分清到底是哪一环断了：
+     blocks 不涨 = 麦克风没起来；peakMax 一直是 0 = 有回调但收不到声音；
+     utters 涨而 sent 不涨 = 断句后又被当成太短扔了。 */
+  let lastErr = '';
+  const stat = { blocks: 0, peakMax: 0, lastPeak: 0, utters: 0, sent: 0 };
+
+  /* ---------------- 音频小工具 ---------------- */
+
+  function peakOf(f32) {
+    let m = 0;
+    for (let i = 0; i < f32.length; i++) {
+      const v = f32[i] < 0 ? -f32[i] : f32[i];
+      if (v > m) m = v;
+    }
+    return m;
+  }
+
+  function merge(list) {
+    let n = 0;
+    for (const c of list) n += c.length;
+    const out = new Float32Array(n);
+    let o = 0;
+    for (const c of list) { out.set(c, o); o += c.length; }
+    return out;
+  }
+
+  /* 线性插值重采样。够用：麦克风素材本来就要过编码器，这点误差听不出来。 */
+  function resample(f32, from, to) {
+    if (!f32.length || from === to) return f32;
+    const ratio = from / to;
+    const n = Math.max(1, Math.floor(f32.length / ratio));
+    const out = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const pos = i * ratio;
+      const i0 = Math.floor(pos);
+      const i1 = Math.min(i0 + 1, f32.length - 1);
+      const t = pos - i0;
+      out[i] = f32[i0] * (1 - t) + f32[i1] * t;
+    }
+    return out;
+  }
+
+  /* 16bit 单声道 WAV。gain 是峰值归一化：老大离麦克风远近差很多，
+     不归一下，小声那句识别率会掉。 */
+  function toWav(f32, rate, gain) {
+    const n = f32.length;
+    const buf2 = new ArrayBuffer(44 + n * 2);
+    const dv = new DataView(buf2);
+    const tag = (off, str) => { for (let i = 0; i < str.length; i++) dv.setUint8(off + i, str.charCodeAt(i)); };
+    tag(0, 'RIFF');
+    dv.setUint32(4, 36 + n * 2, true);
+    tag(8, 'WAVE');
+    tag(12, 'fmt ');
+    dv.setUint32(16, 16, true);      // fmt 块长度
+    dv.setUint16(20, 1, true);       // PCM
+    dv.setUint16(22, 1, true);       // 单声道
+    dv.setUint32(24, rate, true);    // 采样率
+    dv.setUint32(28, rate * 2, true);// 字节率
+    dv.setUint16(32, 2, true);       // 块对齐
+    dv.setUint16(34, 16, true);      // 位深
+    tag(36, 'data');
+    dv.setUint32(40, n * 2, true);
+    let o = 44;
+    for (let i = 0; i < n; i++) {
+      let v = f32[i] * gain;
+      v = v > 1 ? 1 : (v < -1 ? -1 : v);
+      dv.setInt16(o, v < 0 ? v * 0x8000 : v * 0x7fff, true);
+      o += 2;
+    }
+    return buf2;
+  }
+
+  /* btoa 一次吃不下几百 KB（参数一多就 Stack overflow），分块拼。 */
+  function toBase64(u8) {
+    let s = '';
+    const CH = 0x8000;
+    for (let i = 0; i < u8.length; i += CH) {
+      s += String.fromCharCode.apply(null, u8.subarray(i, i + CH));
+    }
+    return btoa(s);
+  }
+
+  /* ---------------- 断句状态机 ---------------- */
+
+  function reset() {
+    inSpeech = false;
+    pre = [];
+    buf = [];
+    silentMs = 0;
+    utterMs = 0;
+  }
+
+  function onAudio(ev) {
+    if (paused) return;
+    const d = ev.inputBuffer.getChannelData(0);
+    const ms = d.length / sr * 1000;
+
+    const peak = peakOf(d);
+    stat.blocks++;
+    stat.lastPeak = peak;
+    if (peak > stat.peakMax) stat.peakMax = peak;
+    /* 噪声底慢跟踪：只在「安静」的时候往下掉，用 0.06 封顶，
+       这样持续的人声不会把门限一路顶上去（顶上去就再也听不见了）。 */
+    noise = noise * 0.98 + Math.min(peak, 0.06) * 0.02;
+    const gate = Math.max(GATE_MIN, noise * GATE_K);
+    const voiced = peak > gate;
+
+    if (!inSpeech) {
+      /* 待命：只留最后 PREROLL_MS 那几块，等人声来 */
+      pre.push(new Float32Array(d));       // 必须复制：这块内存下一轮会被覆盖
+      const keep = Math.max(1, Math.ceil(PREROLL_MS / ms));
+      while (pre.length > keep) pre.shift();
+      if (!voiced) return;
+      inSpeech = true;
+      buf = pre;
+      utterMs = buf.length * ms;
+      silentMs = 0;
+      pre = [];
+      return;
+    }
+
+    buf.push(new Float32Array(d));
+    utterMs += ms;
+    if (voiced) silentMs = 0; else silentMs += ms;
+    if (silentMs >= SILENCE_MS || utterMs >= MAX_UTTER_MS) finish();
+  }
+
+  function finish() {
+    const list = buf;
+    const voicedMs = utterMs - silentMs;
+    reset();
+    /* 太短：咳嗽、碰桌子、椅子响。识别一次是要花钱的，不值得送 */
+    if (voicedMs < MIN_SPEECH_MS || !list.length) return;
+    stat.utters++;
+    /* 出回调栈再编码：14 秒的音频重采样 + 编 WAV 要几十毫秒，
+       在音频回调里做会直接丢掉后面的块。 */
+    setTimeout(() => encode(list), 0);
+  }
+
+  function encode(list) {
+    let b64 = '';
+    let ms = 0;
+    try {
+      const pcm = merge(list);
+      ms = Math.round(pcm.length / sr * 1000);
+      const loud = peakOf(pcm);
+      /* 归一化到 0.92 满量程，最多放 8 倍（纯静音时别把底噪拉成噪音） */
+      const gain = Math.min(8, 0.92 / Math.max(loud, 0.008));
+      const mono = resample(pcm, sr, 16000);
+      b64 = toBase64(new Uint8Array(toWav(mono, 16000, gain)));
+    } catch (e) {
+      if (S.state) S.state({ ok: true, error: '打包失败：' + String((e && e.message) || e) });
+      return;
+    }
+    if (!b64) return;
+    stat.sent++;
+    if (S.chunk) S.chunk(b64, ms);
+  }
+
+  /* ---------------- 开关 ---------------- */
+
+  function report(error) {
+    lastErr = String(error || '');
+    if (S.state) S.state({ ok: false, running: false, error: lastErr });
+  }
+
+  async function start() {
+    if (running) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      report('这台机器上没有 mediaDevices（拿不到麦克风）');
+      return;
+    }
+
+    /* 先问一句「有没有麦克风」，别直接开。
+       没有输入设备的机器上硬开，Chromium 的音频栈会直接 ACCESS_VIOLATION
+       把渲染进程打崩（0xC0000005）—— 崩之前连个 JS 错误都没有，非常难查。
+       查一下设备是很便宜的，而且它能让「没设备」这句提示说清楚。 */
+    try {
+      const list = await navigator.mediaDevices.enumerateDevices();
+      const inputs = list.filter((d) => d.kind === 'audioinput');
+      if (!inputs.length) {
+        report('这台机器上没有麦克风（系统里找不到音频输入设备）');
+        return;
+      }
+    } catch (e) {
+      /* 查不出来不代表没有，继续往下走 */
+    }
+
+    console.log('P1 进入 getUserMedia');
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+    } catch (e) {
+      report('拿不到麦克风（' + String((e && e.name) || '') + '）：Windows 设置 → 隐私 → 麦克风 里放开');
+      return;
+    }
+
+    console.log('P2 拿到麦克风流：' + (stream.getAudioTracks().map((t) => t.label + '/' + t.readyState).join(',') || '无轨道'));
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    console.log('P3 开始建 AudioContext');
+    try {
+      ctx = new Ctx();
+      console.log('P4 AudioContext 建好 state=' + ctx.state + ' sr=' + ctx.sampleRate);
+      sr = ctx.sampleRate || 48000;
+      blockMs = 4096 / sr * 1000;
+      src = ctx.createMediaStreamSource(stream);
+      console.log('P5 MediaStreamSource 好了');
+      node = ctx.createScriptProcessor(4096, 1, 1);
+      console.log('P6 ScriptProcessor 好了');
+      /* 这个节点必须接到 destination 才会被驱动，但直接接就是麦克风外放（啸叫）。
+         中间垫一个 0 增益的 GainNode：照跑，不出声。 */
+      mute = ctx.createGain();
+      mute.gain.value = 0;
+      src.connect(node);
+      console.log('P7 src→node');
+      node.connect(mute);
+      console.log('P8 node→mute');
+      /* 实验：不接 destination。接了才有回调是老规矩，但「麦克风 → 输出设备」
+         这条路径在某些声卡驱动上是会崩的（实测这台机器直接 ACCESS_VIOLATION）。
+         先看断掉之后回调还来不来。 */
+      // mute.connect(ctx.destination);
+      console.log('P9 故意不接 destination');
+    } catch (e) {
+      stop();
+      report('录音起不来：' + String((e && e.message) || e));
+      return;
+    }
+
+    /* 隐藏窗口里的 AudioContext 有可能一上来是 suspended。
+       不 resume 的话回调一次都不会来，表现是「开了但永远听不见」。 */
+    if (ctx.state === 'suspended') {
+      try { await ctx.resume(); } catch (e) { /* 下面看 state 判断 */ }
+    }
+
+    node.onaudioprocess = onAudio;
+    console.log('P10 挂上 onaudioprocess，state=' + ctx.state);
+    running = true;
+    lastErr = '';
+    { let n0 = 0; const probe = () => { if (!running || n0 > 3) return; n0++; console.log('P11 第 ' + n0 + ' 次回调后 stat.blocks=' + stat.blocks); setTimeout(probe, 400); }; setTimeout(probe, 400); }
+    reset();
+    noise = 0.004;
+    paused = false;
+    if (S.state) {
+      S.state({ ok: ctx.state !== 'suspended', running: true, sr, blockMs, error: ctx.state === 'suspended' ? '音频被浏览器挂起了（state=suspended）' : '' });
+    }
+  }
+
+  function stop() {
+    running = false;
+    reset();
+    try { if (node) node.onaudioprocess = null; } catch (e) { /* ignore */ }
+    try { if (node) node.disconnect(); } catch (e) { /* ignore */ }
+    try { if (mute) mute.disconnect(); } catch (e) { /* ignore */ }
+    try { if (src) src.disconnect(); } catch (e) { /* ignore */ }
+    try { if (ctx) ctx.close(); } catch (e) { /* ignore */ }
+    try { if (stream) stream.getTracks().forEach((t) => t.stop()); } catch (e) { /* ignore */ }
+    node = mute = src = ctx = stream = null;
+  }
+
+  function setPaused(v) {
+    paused = !!v;
+    /* 她开口的那一刻，老大正在说的这半句已经作废了 —— 留着切出来只会是一段残句 */
+    if (paused) reset();
+  }
+
+  if (S.on) {
+    S.on((m) => {
+      const cmd = m && m.cmd;
+      if (cmd === 'on') start();
+      else if (cmd === 'off') stop();
+      else if (cmd === 'pause') setPaused(true);
+      else if (cmd === 'resume') setPaused(false);
+      else if (cmd === 'stats') {
+        /* 走 IPC 回，而不是让主进程 executeJavaScript 过来读：
+           隐藏窗口的 executeJavaScript 会永远挂住（实测踩过），IPC 这条路是通的。 */
+        if (S.state && window.__asrStats) S.state(Object.assign({ kind: 'stats' }, window.__asrStats()));
+      }
+    });
+  }
+
+  /* 给 --asr-probe 看的。藏在一个窗口里的东西没法肉眼观察，
+     没有这组数字，「听不见」就只能靠猜。 */
+  window.__asrStats = () => ({
+    ok: running,
+    running: running,
+    paused: paused,
+    sr: sr,
+    ctxState: ctx ? ctx.state : 'none',
+    blocks: stat.blocks,
+    peakMax: Math.round(stat.peakMax * 1000) / 1000,
+    lastPeak: Math.round(stat.lastPeak * 1000) / 1000,
+    noise: Math.round(noise * 1000) / 1000,
+    gate: Math.round(Math.max(GATE_MIN, noise * GATE_K) * 1000) / 1000,
+    utters: stat.utters,
+    sent: stat.sent,
+    err: lastErr,
+  });
+
+  /* 主进程可能比这个页面起得早：报一声「我在了」，让它把该发的发过来 */
+  if (S.ready) S.ready();
+})();
+</script>
+</body>
+</html>

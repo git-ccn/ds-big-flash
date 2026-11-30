@@ -854,6 +854,138 @@ function mimoSynth(text, o) {
   });
 }
 
+/* ------------------------------------------------- MiMo：语音识别（听老大说话）
+ *
+ * 和上面的 mimoSynth 共用同一个端点、同一个 api-key，但 body 完全不是一回事：
+ *   合成 → audio:{format,voice}，要念的文本放 assistant
+ *   识别 → messages[].content 里塞 {type:'input_audio'}，结果在 choices[0].message.content
+ * 两套参数混着传只会 400，别图省事合成一份。
+ *
+ * 官方文档：https://mimo.mi.com/docs/zh-CN/api/audio/Speech-Recognition-post
+ * 音频只认 wav / mp3，必须 base64 内联（不收远程 URL），base64 后 <=10MB。
+ * 本机实测：20 秒 mp3（319KB → base64 416KB）1.59 秒返回、逐字准确，
+ * usage.seconds=20（按音频时长计费，¥0.5/小时）。
+ * 1 秒 mp3 约 16KB，10MB 的帽子够说 8 分钟 —— 按着说话够不着。
+ */
+
+const MIMO_ASR_MODEL = 'mimo-v2.5-asr';
+const MIMO_ASR_TIMEOUT = 60000;
+const MIMO_ASR_MAX_B64 = 10 * 1024 * 1024;
+
+/* content 有时候是字符串，有时候是 [{type:'text',text:'…'}] 这种数组，
+   别假设只有一种形状 —— 另一种形状直接 .trim() 会抛。 */
+function pickAsrText(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content.map((p) => (p && typeof p.text === 'string' ? p.text : '')).join('');
+  }
+  return '';
+}
+
+/**
+ * 一段音频 → 一段文字。成功给字符串，失败 throw。
+ * @param {Buffer|string} audio Buffer，或者已经是 base64 的字符串（可带 data: 前缀）
+ * @param {{apiKey?:string, format?:string, language?:string,
+ *          endpoint?:string, timeout?:number, maxBytes?:number}} o
+ */
+function mimoAsr(audio, o) {
+  const opt = o || {};
+  const apiKey = String(opt.apiKey == null ? '' : opt.apiKey).trim();
+  if (!apiKey) {
+    throw new Error('MiMo 的 key 还没填：config.json 里的 mimoApiKey'
+      + '（platform.xiaomimimo.com → 控制台 → API Keys，形如 sk-xxxxxxxx）');
+  }
+
+  let b64 = '';
+  if (typeof audio === 'string') b64 = audio.trim().replace(/^data:[^,]*,/, '');
+  else if (Buffer.isBuffer(audio) && audio.length) b64 = audio.toString('base64');
+  if (!b64) throw new Error('没有音频可识别');
+
+  const cap = opt.maxBytes || MIMO_ASR_MAX_B64;
+  if (b64.length > cap) {
+    throw new Error('这段音频太大了（base64 后 ' + Math.round(b64.length / 1024 / 1024)
+      + 'MB，上限 ' + Math.round(cap / 1024 / 1024) + 'MB），说短一点');
+  }
+
+  const fmt = String(opt.format == null ? '' : opt.format).toLowerCase() === 'mp3' ? 'mp3' : 'wav';
+  const mime = fmt === 'mp3' ? 'audio/mpeg' : 'audio/wav';
+  const endpoint = String(opt.endpoint == null ? '' : opt.endpoint).trim() || MIMO_ENDPOINT;
+  const timeout = opt.timeout || MIMO_ASR_TIMEOUT;
+  const lang = String(opt.language == null ? '' : opt.language).trim();
+
+  const body = {
+    model: MIMO_ASR_MODEL,
+    messages: [{
+      role: 'user',
+      content: [{ type: 'input_audio', input_audio: { data: 'data:' + mime + ';base64,' + b64 } }],
+    }],
+  };
+  if (lang) body.asr_options = { language: lang };
+
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(endpoint); } catch (e) { return reject(new Error('MiMo 接口地址不对：' + endpoint)); }
+    const lib = u.protocol === 'http:' ? http : https;
+    const payload = Buffer.from(JSON.stringify(body), 'utf8');
+    let settled = false;
+    const ok = (v) => { if (!settled) { settled = true; resolve(v); } };
+    const bad2 = (e) => { if (!settled) { settled = true; reject(e); } };
+
+    let req;
+    try {
+      req = lib.request({
+        protocol: u.protocol,
+        hostname: u.hostname,
+        port: u.port || (u.protocol === 'http:' ? 80 : 443),
+        path: (u.pathname || '/') + (u.search || ''),
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'content-length': payload.length,
+          'api-key': apiKey,
+        },
+        agent: u.protocol === 'https:' ? mimoAgent : undefined,
+      }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(Buffer.from(c)));
+        res.on('error', bad2);
+        res.on('end', () => {
+          if (settled) return;
+          const buf = Buffer.concat(chunks);
+          let j = null;
+          try { j = JSON.parse(buf.toString('utf8')); } catch (e) { /* 下面按原文报 */ }
+
+          if (res.statusCode !== 200) {
+            let detail = '';
+            if (j && j.error) detail = j.error.message || j.error.code || JSON.stringify(j.error);
+            else if (j && j.message) detail = j.message;
+            else detail = buf.toString('utf8');
+            return bad2(new Error('MiMo 识别 HTTP ' + res.statusCode
+              + (detail ? '：' + String(detail).replace(/\s+/g, ' ').slice(0, 220) : '（回了空正文）')));
+          }
+
+          const msg = j && j.choices && j.choices[0] && j.choices[0].message;
+          const text = pickAsrText(msg && msg.content).trim();
+          if (!text) {
+            return bad2(new Error('MiMo 说成功，但没识别出字：'
+              + JSON.stringify(j || buf.toString('utf8')).slice(0, 220)));
+          }
+          return ok(text);
+        });
+      });
+    } catch (e) {
+      return bad2(e);
+    }
+
+    req.on('error', bad2);
+    req.setTimeout(timeout, () => {
+      bad2(new Error('MiMo 识别超时（' + Math.round(timeout / 1000) + ' 秒）'));
+      try { req.destroy(); } catch (e) { /* ignore */ }
+    });
+    req.end(payload);
+  });
+}
+
 function routeStream(req, res, s) {
   if (s.buf) return serveBuf(req, res, s.buf);
 
@@ -1115,6 +1247,8 @@ module.exports = {
   DEFAULT_VOICE, VOICES, VOLCANO_VOICES, BREEZE_VOICES, MIMO_VOICES, PROVIDERS,
   /* MiMo 那一路：hasMimoKey 给菜单判「key 填没填」，mimoSynth 给 test-mimo.js 直调 */
   hasMimoKey, mimoSynth, mimoStyle, MIMO_ENDPOINT, MIMO_MODEL,
+  /* 语音识别那一路：输入条按着说话用完就调它（见文件上部 MiMo ASR 那段） */
+  mimoAsr, pickAsrText, MIMO_ASR_MODEL, MIMO_ASR_MAX_B64,
   normProvider, voicesOf, defaultVoiceOf, belongsTo, volcanoSpeechRate,
   hasVolcanoKey, volcanoHeaders,
   /* 自检脚本和测试要用：把火山的合成单独拿出来，别走缓存 / 队列 */

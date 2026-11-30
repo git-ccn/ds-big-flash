@@ -1,0 +1,171 @@
+/* 「她要给出去的东西该落在哪儿」的单测：不联网、不起 Electron、不花钱。
+ *
+ * 老大原话（2026-11）：「现在我让他把什么东西给我，比如我说给我一个网址链接，
+ * 他直接在对话里显示出来，其实我是希望他写在他的工作区里面，我要告诉他写在
+ * 工作区他才会写，优化一下」。
+ *
+ * 根因不是模型偷懒：整份 toolProtocol 里只有「怎么查、怎么动手、查完怎么说」，
+ * 一个字都没讲**她要给出去的那份东西该落在哪儿**。于是默认行为就是把结果念在
+ * 气泡里 —— 老大复制不走，往上滚三屏也没了。
+ *
+ * 光写规则不够（跟 seeHint 一模一样的教训）：所以还有 deliverHint()，
+ * 把「这一句是要一份能拿到手的东西」当成**当轮的事实**补在 system 尾部。
+ * 真机验证在 test/deliver-live.js（花钱，不进 npm test），四句全过。
+ *
+ * 钉死六件事：
+ *   A. 提示词里有「东西放哪儿」这一组，且说清了落在「她给的」目录
+ *   B. 例外也写清了：一句能说完的答案 / 闲聊 / 解释性回答不落盘
+ *   C. 没有工作区时整段不出现（老提示词一个字不差）
+ *   D. toolProtocol 自己的编号仍然连续、条数对得上（手改这段最容易砸编号）
+ *   E. deliverHint 只在该出的时候出（闲聊、求解释的句式一律不出）
+ *   F. 示例里不再钉死某个具体日期（真机照出来的：她会照抄那个日期）
+ *
+ * 跑法：node test/deliver.test.js
+ */
+'use strict';
+const os = require('os');
+const path = require('path');
+const fs = require('fs');
+
+/* 每次跑用独立目录，绝不碰真的 chat.json（照 see-intent.test.js 的做法） */
+const TMP = path.join(os.tmpdir(), 'ds-deliver-' + process.pid);
+
+const Module = require('module');
+const orig = Module._load;
+Module._load = function (req) {
+  if (req === 'electron') {
+    return {
+      app: { getPath: () => TMP },
+      safeStorage: {
+        isEncryptionAvailable: () => false,
+        encryptString: () => Buffer.from(''),
+        decryptString: () => '',
+      },
+    };
+  }
+  return orig.apply(this, arguments);
+};
+
+let pass = 0;
+let fail = 0;
+const ok = (name, cond, extra) => {
+  if (cond) { pass++; }
+  else { fail++; console.log('  FAIL ' + name + (extra ? '  → ' + extra : '')); }
+};
+const group = (t) => console.log('\n== ' + t);
+
+const dsai = require('../deepseek.js');
+
+const WS = 'D:\\company\\ai-agentDemo\\deepseekLive2d';
+const SP = dsai.systemPrompt({ active: true, workspace: WS });
+const SP_EMPTY = dsai.systemPrompt({ active: true, workspace: '' });
+/* toolProtocol 自己那一段：人格规则里也有 1. 2. 3.，各自独立编号，不能混着数 */
+const T_SEG = (() => {
+  const a = SP.indexOf('【动手能力');
+  const b = SP.indexOf('【怎么接话');
+  return (a >= 0 && b > a) ? SP.slice(a, b) : SP;
+})();
+
+/* ------------------------------------------------ A. 交付物落在哪儿（有工作区） */
+group('A. 提示词里有一组「东西放哪儿」');
+{
+  ok('有这一组的标题', /——\s*东西放哪儿\s*——/.test(SP));
+  ok('说了落在「她给的」目录', SP.indexOf('她给的') >= 0);
+  ok('说了链接累积到同一个 链接.md', SP.indexOf('链接.md') >= 0);
+  ok('说了追加用 append:true', /append:true/.test(SP));
+  ok('说了气泡里只留一句「放这儿了」', SP.indexOf('放这儿了') >= 0);
+  ok('说了工作文件夹的真实路径', SP.indexOf(WS) >= 0);
+  ok('讲了为什么（复制不走 / 滚上去就没了）', /复制不走|翻不回来|滚上去/.test(SP));
+}
+
+/* ----------------------------------------------------- B. 例外：这些不落盘 */
+group('B. 例外写清了（别把每句回话都做成文件）');
+{
+  ok('一句能说完的答案不落盘', /一句能说完/.test(SP));
+  ok('闲聊不落盘', /闲聊/.test(SP));
+  ok('解释性回答不落盘', /解释性回答/.test(SP));
+  ok('老大明说「就在这儿说」时听他的', SP.indexOf('就在这儿说') >= 0);
+  ok('提了不落盘的原因（否则真东西找不到）', /废话|反而找不到/.test(SP));
+}
+
+/* ------------------------------------------- C. 没工作区时整段不出现（老提示词不变） */
+group('C. 空工作区 → 一个字都不加');
+{
+  ok('没有这一组', SP_EMPTY.indexOf('东西放哪儿') < 0);
+  ok('没有「她给的」', SP_EMPTY.indexOf('她给的') < 0);
+  ok('有工作区时确实更长', SP.length > SP_EMPTY.length, SP.length + ' vs ' + SP_EMPTY.length);
+}
+
+/* --------------------------------------------------- D. 编号没被手改砸掉 */
+group('D. toolProtocol 的编号仍然连续');
+{
+  const nums = (T_SEG.match(/^\d+\. /gm) || []).map((s) => parseInt(s, 10));
+  ok('编号 1..' + nums.length + ' 连续', nums.length > 0 && nums.every((v, k) => v === k + 1),
+    JSON.stringify(nums));
+  /* 20 -> 21：新增的是「不知道文件叫什么先用 list_dir、改文件用 edit_file」那条，
+     配合这次新加的两件工具。计数继续钉死，不是放宽。 */
+  ok('一共 21 条（原来 16 条 + 交付 4 条 + 看目录/精确改 1 条）', nums.length === 21, nums.length + ' 条');
+  ok('新增的 4 条真的在这一段里', (T_SEG.match(/她给的/g) || []).length >= 3);
+}
+
+/* ------------------------------------------------ E. deliverHint 该出才出 */
+group('E. deliverHint：要东西才出，求解释不出');
+{
+  const YES = [
+    '给我一个网址链接',
+    '给我个 DeepSeek 官网地址',
+    '帮我整理一下这几个链接',
+    '帮我整理一份清单：买牛奶、交电费',   // 真机照出来的漏网说法，别再漏
+    '列个清单',
+    '列一下明天要干的事',
+    '把刚才那些网址存一下',
+    '导出成表格',
+    '来一份配置说明',
+  ];
+  for (const t of YES) {
+    const h = dsai.deliverHint(t);
+    ok('「' + t + '」→ 出', !!h, '没出');
+    if (h) ok('  └ 指向「她给的」', h.indexOf('她给的') >= 0, h.slice(0, 60));
+  }
+
+  const NO = [
+    '今天有点累，早点睡',
+    '给我讲讲这个东西的原理',
+    '说说怎么回事',
+    '给我看看这个报错',
+    '为什么我的代码跑不起来',
+    '哈哈',
+    '',
+    '   ',
+  ];
+  for (const t of NO) {
+    ok('「' + (t || '(空)') + '」→ 不出', !dsai.deliverHint(t), dsai.deliverHint(t));
+  }
+}
+
+/* ------------------------------------------------------ F. 不当话说死 */
+group('F. hint 本身不出错');
+{
+  ok('不是 undefined', typeof dsai.deliverHint('给我个链接') === 'string');
+  ok('吃 null 不炸', dsai.deliverHint(null) === '');
+  ok('吃非字符串不炸', dsai.deliverHint(123) === '');
+  const h = dsai.deliverHint('给我一个网址链接');
+  ok('带上了老大原话', h.indexOf('给我一个网址链接') >= 0);
+  ok('明说了别整段打在对话里', h.indexOf('别把内容整段打在对话里') >= 0);
+  ok('不太长（每轮都拼，别把提示词撑爆）', h.length < 400, h.length + ' 字');
+  ok('超长输入被截断', dsai.deliverHint('给我' + '链'.repeat(300)).length < 500);
+}
+
+/* --------------------------------- G. 示例里不许钉死具体日期（会被照抄） */
+group('G. 提示词里没有写死的示例日期');
+{
+  ok('这一段里没有 yyyy-mm-dd 形式的死日期', !/\d{4}-\d{2}-\d{2}/.test(T_SEG),
+    (T_SEG.match(/\d{4}-\d{2}-\d{2}/g) || []).join(','));
+  ok('但说了日期照【现在】那行来', /【现在】/.test(SP));
+}
+
+/* ------------------------------------------------------------- 收尾 */
+try { fs.rmSync(TMP, { recursive: true, force: true }); } catch (e) { /* 忽略 */ }
+
+console.log('\n=== ' + (fail ? 'FAIL ' + fail + ' 项' : '全通过') + '：' + pass + ' 项过' + (fail ? '，' + fail + ' 项挂' : '') + ' ===');
+process.exit(fail ? 1 : 0);

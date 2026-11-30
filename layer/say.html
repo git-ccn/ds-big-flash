@@ -161,7 +161,10 @@
 
   inp.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); return; }
-    if (e.key === 'Escape') { e.preventDefault(); S.close(); }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      S.close();
+    }
   });
 
   /* busy 时按钮是「让她停下」，不是发送 */
@@ -194,6 +197,7 @@
     if (typeof s.busy === 'boolean') setBusy(s.busy);
     else refresh();
   });
+
 
   setBusy(false);
   focusIn();

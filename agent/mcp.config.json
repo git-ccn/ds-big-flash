@@ -11,7 +11,13 @@
     "  若哪天又把这台机器的 node 降回 16，请把下面的 enabled 改成 false，否则每次启动都要白等 50 秒。",
     "",
     "command 也可以填绝对路径（比如项目内置的便携版 node），但注意这里要填的是【能跑 npm 的可执行文件】，",
-    "  Windows 上 shell:false 起不了 .cmd/.bat，所以填 npm.cmd 会被自动转成 cmd.exe /d /s /c 调用，不用你操心。"
+    "  Windows 上 shell:false 起不了 .cmd/.bat，所以填 npm.cmd 会被自动转成 cmd.exe /d /s /c 调用，不用你操心。",
+    "",
+    "deny：按**工具本名**跳过一些 MCP 工具，不挂进工具表。现在跳的是 search 和 fetchWebContent ——",
+    "  它们和内置的 web_search / web_fetch 功能重复。重复的代价不是多几个字，而是模型会挑错那个：",
+    "  内置那份 description 是反复调过的（「心里一冒出问号就先搜一次」），模型认它；MCP 那份直接把 JSON 原文丢回来。",
+    "  剩下挂上的 fetchGithubContent / queryDocs 是内置没有的能力，留着才有意义。",
+    "  想全挂也行：把 deny 改成 []。"
   ],
   "servers": [
     {
@@ -21,6 +27,7 @@
       "env": {
         "MODE": "stdio"
       },
+      "deny": ["search", "fetchWebContent"],
       "enabled": true,
       "timeout_ms": 60000
     }

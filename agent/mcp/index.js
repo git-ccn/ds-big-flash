@@ -83,6 +83,7 @@ function loadConfig(file) {
       env: s.env && typeof s.env === 'object' ? s.env : undefined,
       cwd: s.cwd ? String(s.cwd) : undefined,
       timeout_ms: Number(s.timeout_ms) > 0 ? Number(s.timeout_ms) : undefined,
+      deny: Array.isArray(s.deny) ? s.deny.map(String) : [],
     });
   }
 
@@ -260,16 +261,41 @@ async function boot(opts) {
     return null;
   }
 
+  /* 哪些工具不该给模型看：配置里的 deny，按「server 名 + 工具本名」匹配。
+   *
+   * 只影响**注册**这一步，hub.tools 里仍然是完整的 —— 因为调用方还要靠
+   * hub.tools 里那条 search 去换掉 web_search 的地基（见 main.js）。
+   * 要是连 hub.tools 都滤掉，web_search 就会悄悄回落成抓 bing HTML 的老路，
+   * 而日志上看着一切正常：这正是最难查的那种坏法。
+   *
+   * 为什么要有 deny：MCP 也带 search / fetchWebContent，和内置的 web_search /
+   * web_fetch 干同一件事。多挂一份的代价不是多几个字，而是模型会挑错那个 ——
+   * 内置的 description 是反复调过的（"心里一冒出问号就先搜一次"），模型认它；
+   * MCP 那个直接把 JSON 原文丢回来，没经过 formatSearchJson，模型读着更费劲。 */
+  const denyByServer = new Map();
+  for (let i = 0; i < cfg.servers.length; i++) {
+    const sv = cfg.servers[i];
+    if (sv && sv.name) denyByServer.set(sv.name, new Set(sv.deny || []));
+  }
+
+  const skipped = [];
+  const visible = hub.tools.filter((t) => {
+    const d = t && t.mcp ? denyByServer.get(t.mcp.server) : null;
+    if (d && d.has(t.mcp.tool)) { skipped.push(t.mcp.server + '/' + t.mcp.tool); return false; }
+    return true;
+  });
+
   let registered = 0;
   if (typeof o.register === 'function') {
     try {
-      registered = o.register(hub.tools);
+      registered = o.register(visible);
     } catch (e) {
       log('[mcp] 工具注册失败：' + String((e && e.message) || e));
     }
   }
 
   log('[mcp] ' + hub.summary() + '，已挂 ' + registered + ' 个工具');
+  if (skipped.length) log('[mcp] 按配置跳过：' + skipped.join('、'));
   if (hub.errors.length) log('[mcp] 没连上的：\n' + hub.errorText());
   return hub;
 }
