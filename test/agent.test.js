@@ -117,6 +117,22 @@ function ok(name, cond, extra) {
   ok('碰文件的内联代码照样要问', risk('node', ['-e', "require('fs').unlinkSync('a')"]) === 'medium');
   ok('内联代码里的子进程也要问', risk('node', ['-e', "require('child_process').exec('calc')"]) === 'medium');
 
+  /* 2026-11 简化：常用只读命令放行、curl/wget 降成问一次、打开网址走 explorer/start 安全分支 */
+  ok('curl 只问一次（不再直接拒）', risk('curl', ['https://example.com']) === 'medium');
+  ok('wget 只问一次', risk('wget', ['https://example.com']) === 'medium');
+  ok('findstr 只读免问', risk('findstr', ['/s', 'foo', '*.js']) === 'low');
+  ok('tree 只读免问', risk('tree', ['/f']) === 'low');
+  ok('ping 只读免问', risk('ping', ['127.0.0.1']) === 'low');
+  ok('nslookup 只读免问', risk('nslookup', ['example.com']) === 'low');
+  ok('netstat 只读免问', risk('netstat', []) === 'low');
+  ok('set 只读免问', risk('set', []) === 'low');
+  ok('explorer 打开文件夹免问', risk('explorer', [process.cwd()]) === 'low');
+  ok('explorer 打开网址免问', risk('explorer', ['https://example.com']) === 'low');
+  ok('explorer 打开文件要问', risk('explorer', ['package.json']) === 'medium');
+  ok('start 一个网址免问', risk('start', ['https://example.com']) === 'low');
+  ok('start "" 网址免问（cmd 常见写法）', risk('start', ['', 'https://example.com']) === 'low');
+  ok('start 启动程序仍然拒', risk('start', ['notepad.exe']) === 'blocked');
+
   /* 环境白名单：key 必须不带出去 */
   const env = guard.buildEnv({ PATH: 'x', DEEPSEEK_API_KEY: 'sk-secret', HOME: 'h' });
   ok('env 不带 DEEPSEEK_API_KEY', env.DEEPSEEK_API_KEY === undefined);

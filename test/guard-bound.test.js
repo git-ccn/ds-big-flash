@@ -118,7 +118,7 @@ function ok(name, cond, extra) {
   const toolsSrc = fs.readFileSync(__dirname + '/../agent/tools.js', 'utf8');
   ok('tools.js 在 run_command 里剥引号', /args\.map\(String\)\.map\(guard\.unwrapQuote\)/.test(toolsSrc));
   ok('tools.js 把 cwd 也交给 guard（相对路径要按她站的地方判）',
-    /guard\.classify\(cmd, \{ workspace: WORKSPACE, cwd:/.test(toolsSrc));
+    /guard\.classify\(cmd, \{ workspace: WORKSPACE, cwd/.test(toolsSrc));
   ok('exec 的 quoteArg 自己会加引号（剥了也丢不了空格）',
     require('../agent/exec.js').quoteArg('我的 文件夹') === '"我的 文件夹"');
 }
@@ -220,7 +220,7 @@ function ok(name, cond, extra) {
 {
   console.log('-- 老的黑名单（放开边界不该动到这些）');
 
-  ['format', 'cmd', 'reg', 'sc', 'taskkill', 'rundll32', 'certutil', 'curl',
+  ['format', 'cmd', 'reg', 'sc', 'taskkill', 'rundll32', 'certutil',
     'shutdown', 'netsh', 'wmic', 'mshta'].forEach((p) => {
     ok(p + ' 仍 blocked', R(p, []) === 'blocked');
   });
@@ -229,6 +229,20 @@ function ok(name, cond, extra) {
   ok('git status 仍 low', R('git', ['status']) === 'low');
   ok('git push 不问（只有覆写和删除要问）', R('git', ['push']) === 'low');
   ok('dir 带 & 仍然拒', R('dir', ['x&format c:']) === 'blocked');
+
+  /* 2026-11 简化：curl / wget 降成问一次；常用只读命令放行 */
+  ok('curl 现在只问一次', R('curl', ['https://example.com']) === 'medium', R('curl', ['https://example.com']));
+  ok('wget 现在只问一次', R('wget', ['https://example.com']) === 'medium', R('wget', ['https://example.com']));
+  ok('findstr 只读免问', R('findstr', ['/s', 'foo', '*.js']) === 'low');
+  ok('tree 只读免问', R('tree', ['/f']) === 'low');
+  ok('ping 只读免问', R('ping', ['127.0.0.1']) === 'low');
+  ok('nslookup 只读免问', R('nslookup', ['example.com']) === 'low');
+  ok('netstat 只读免问', R('netstat', []) === 'low');
+  ok('explorer 打开文件夹免问', R('explorer', [process.cwd()]) === 'low');
+  ok('explorer 打开网址免问', R('explorer', ['https://example.com']) === 'low');
+  ok('explorer 打开文件仍要问', R('explorer', ['package.json']) === 'medium');
+  ok('start 一个网址免问', R('start', ['https://example.com']) === 'low');
+  ok('start 启动程序仍然拒', R('start', ['notepad.exe']) === 'blocked');
 }
 
 console.log('\n' + (bad ? '有 ' + bad + ' 条 FAIL' : 'ALL PASS ' + total + '/' + total));

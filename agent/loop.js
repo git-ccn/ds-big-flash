@@ -44,12 +44,12 @@
  *
  * ## 两道时间闸：软截止负责收口，硬闸负责保命
  *
- *   SOFT_DEADLINE (70s)  到点后**下一步直接变收口轮**。已经拿到的工具结果都躺在
+ *   SOFT_DEADLINE (5.5min) 到点后**下一步直接变收口轮**。已经拿到的工具结果都躺在
  *                        `convo` 里，足够她给个结论 —— 绝大多数「跑太久」落在这一档，
  *                        老大看到的是一句正常的话，而不是一片空白。
- *   TURN_TIMEOUT  (90s)  真的掐断（AbortController）。能到这一档说明连收口都来不及，
+ *   TURN_TIMEOUT  (6min)  真的掐断（AbortController）。能到这一档说明连收口都来不及，
  *                        此时至少要把她已经流出来的半句话交出去（`lastText`），
- *                        不能让她凭空消失。
+ *                        不能让她凭空消失。主动搭话会显式传更短的预算。
  *
  * ## ⚠️ 历史污染：这一条会让下一轮直接 400
  *
@@ -80,11 +80,33 @@
 const tools = require('./tools');
 
 const MAX_STEPS = Infinity;       // 一步 = 一次模型调用。默认不限步：靠她自己不再要工具来收口
-const TURN_TIMEOUT = 90_000;      // 硬闸：到点真的掐断（保命用，不是收口手段）
-const WRAPUP_RESERVE = 20_000;    // 留给收口轮的时间：不截这一步，让它有机会把话说完
+/* 整轮的时间预算。原来是 90 秒 —— 那是「桌宠回一句话」的尺度，不是「把活干完」的
+ * 尺度：读几个文件、改几处、跑一次测试就超了，于是她每次都在快完成时被收口，
+ * 老大看到的就是「propose 了一堆、一个都没落地」。
+ *
+ * 现在用户主动发起的一轮给 6 分钟（软截止 5 分 30 秒后收口），足够十几二十步
+ * 真实操作；单条命令自己的超时（exec 5 分钟）和聊天窗的「停」按钮照旧兜底。
+ * 主动搭话那条路本来就显式传了更短的 timeoutMs，不受影响。 */
+const TURN_TIMEOUT = 6 * 60 * 1000;
+const WRAPUP_RESERVE = 30_000;    // 留给收口轮的时间：不截这一步，让它有机会把话说完
 const SOFT_DEADLINE = TURN_TIMEOUT - WRAPUP_RESERVE;  // 软截止：到点后下一步变成收口轮
 const MAX_CALLS_PER_STEP = 4;     // 一步里最多接几个工具调用
 const TOOL_TEXT_MAX = tools.RESULT_MAX;
+
+/* 一轮里 `convo` 的字数上限。工具结果每条最多 8000 字，二十步就是 16 万字 ——
+ * 远超模型窗口，下一轮请求直接 400，前面干的活全白费。
+ * 到线以后把**较早的**工具结果折叠成一句占位（角色和 tool_call_id 都不动，
+ * 不然上游会因为「tool_call 没有呼应」整段拒绝），最近几条保持原样。
+ * 这不是 Claude Code 那种摘要压缩，但它是确定性的、不额外花钱、也绝不会把
+ * 「工具结果」和「模型说的话」搞混。 */
+const CONTEXT_BUDGET = 80_000;
+const KEEP_RECENT_TOOL = 4;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/* 值得重试的临时故障。鉴权 / 参数 / 余额这类重试多少次都一样，直接交出去。
+ * abort 不重试 —— 那是老大按了停。 */
+const TRANSIENT_CODES = new Set(['rate', 'server', 'network', 'timeout']);
 
 /**
  * 收口轮那句提示。
@@ -142,6 +164,67 @@ const NUDGE_MESSAGE = {
     '如果你那句话本来不是在承诺动手（比如只是回答问题，或者还得先问清楚要什么），' +
     '就忽略这条提示，按你的判断继续。',
 };
+
+/**
+ * 电脑操作「点歪了 / 窗口被最小化」时推她一次。
+ *
+ * 真实翻车：让她给 QQ 某人发消息，她点偏了、把 QQ 最小化了，然后回一句
+ * 「我点歪了」就收工。目标是「发消息」，不是「汇报点歪」——这时候正确动作是
+ * `list_windows` 看 QQ 还在不在 → `focus_window` 还原 → 截图重新定位 → 再点。
+ *
+ * 这条和 `NUDGE_MESSAGE` 一样：只在本次请求副本里，不 push 进 convo；
+ * 每轮最多推一次，推不动就老老实实把失败交出去。
+ */
+const RECOVERY_MESSAGE = {
+  role: 'user',
+  content:
+    '（这是系统提示，不是老大说的）你刚才操作电脑时遇到了偏差（点歪 / 窗口被最小化 / 控件没点中）。' +
+    '这**不是任务结束**，不要只回一句「点歪了 / 失败了」就收工。\n' +
+    '按这个顺序恢复：\n' +
+    '1. 用 list_windows 看目标窗口还在不在（最小化的会标出来）；\n' +
+    '2. 在就 focus_window 切回去（最小化的会自动还原）；不在了就 launch_app / open_url 重新打开；\n' +
+    '3. screenshot 重新看位置；优先 ui_click 按控件名点，点不了再用 click_image 给截图坐标；\n' +
+    '   **不要再用 click 的绝对坐标猜** —— 那是误差最大的一种。\n' +
+    '4. 至少换一种办法再试 2 次。真的过不去，才说明卡在哪一步。',
+};
+
+/** 她说的话像「操作失误」——只用来触发一次恢复推动，不做任务成败判断。 */
+const COMPUTER_TROUBLE_RE =
+  /点歪|点偏|点错|最小化|缩成|缩了|没点中|没点到|没找到|打不开|没打开|操作失败|没成功|弄错了|位置不对/;
+
+function looksLikeComputerTrouble(text) {
+  const t = String(text || '').trim();
+  if (!t) return false;
+  return COMPUTER_TROUBLE_RE.test(t);
+}
+
+/**
+ * 「这个格式读不了」时推她一次。
+ *
+ * 真实翻车：老大发一个 PDF，她说「读不了，工具不支持」就收工。
+ * 目标是「把内容读出来」，不是「报告读不了」——正确顺序是
+ * read_document → 截图/看图 → find_capability / 本机 pdftotext/soffice → 再放弃。
+ */
+const FORMAT_RECOVERY_MESSAGE = {
+  role: 'user',
+  content:
+    '（这是系统提示，不是老大说的）你刚才读文件时卡在格式上了（读不了 / 不支持 / 二进制 / 没有文字层）。' +
+    '这**不是任务结束**，不要只回一句「读不了」就收工。按顺序试：\n' +
+    '1. PDF / Word / PPT / Excel 用 **read_document**（不要用 read_file）；\n' +
+    '2. 图片 / 扫描版 PDF 用 screenshot / look_at_image 看内容；\n' +
+    '3. 还不行的格式：用 **find_capability** 找对应能力（扫描版 PDF 找 OCR、老 Office 找转换器），' +
+    '或者用 run_command 跑 `where pdftotext` / `python --version` / `where soffice` / `where pandoc` 看本机有没有现成工具；\n' +
+    '4. 至少试两种再放弃；放弃时说清楚试过哪几种、分别卡在哪。',
+};
+
+const FORMAT_TROUBLE_RE =
+  /读不了|读不出|抽不出|不支持|处理不了|无法读取|识别不了|没有文字层|二进制|格式.{0,6}(不行|不支持)|没有.{0,4}工具/;
+
+function looksLikeFormatTrouble(text) {
+  const t = String(text || '').trim();
+  if (!t) return false;
+  return FORMAT_TROUBLE_RE.test(t);
+}
 
 /** 「只表态、没动手」的意图词。故意的宽：宁可多推一次，也不要再交一句空承诺 */
 const PROMISE_RE =
@@ -264,6 +347,67 @@ function ensureCallId(call, step, i) {
   };
 }
 
+function convoChars(list) {
+  let n = 0;
+  for (const m of list || []) n += String((m && m.content) || '').length + 24;
+  return n;
+}
+
+/**
+ * 把一轮里越滚越大的工具结果折叠掉，防止下一轮请求撑爆模型窗口。
+ *
+ * 只动 `role:'tool'` 的 **content** —— role、tool_call_id、assistant 的
+ * tool_calls 全部原样保留。这是硬约束：上游要求每个 tool_call 都有呼应的
+ * tool 消息，删掉或重排任何一条都会整段 400。
+ *
+ * 两档：
+ *   ① 保留最近 KEEP_RECENT_TOOL 条工具结果原文，其余的换成一句占位；
+ *   ② 还超线，就从最旧的那条开始，把保留下来的结果截到 2000 字。
+ * 折叠过的内容会一直留在这一轮的 convo 里（模型看得到「这里被省略过」），
+ * 不会假装自己看过。需要原文它会重新调用工具。
+ *
+ * @returns {{compacted:boolean, omitted:number, truncated:number, chars:number}}
+ */
+function compactConvo(convo, budget) {
+  const cap = Number(budget) > 0 ? Number(budget) : CONTEXT_BUDGET;
+  const list = Array.isArray(convo) ? convo : [];
+  let total = convoChars(list);
+  if (total <= cap) return { compacted: false, omitted: 0, truncated: 0, chars: total };
+
+  const toolIdx = [];
+  list.forEach((m, i) => { if (m && m.role === 'tool') toolIdx.push(i); });
+  const keep = new Set(toolIdx.slice(-KEEP_RECENT_TOOL));
+
+  let omitted = 0;
+  list.forEach((m, i) => {
+    if (!m || m.role !== 'tool' || keep.has(i)) return;
+    const c = String(m.content || '');
+    if (!c) return;
+    const short = '（较早的工具结果已省略：原文 ' + c.length + ' 字。需要的话重新调用对应工具再取一次。）';
+    total -= c.length - short.length;
+    m.content = short;
+    omitted += 1;
+  });
+
+  /* 第二档：最近几条本身也可能很大（write_file 的长内容、npm install 的输出）。
+   * 从最旧的开始截，保住最新的那一条完整 —— 模型下一步最需要的是刚拿到的结果。 */
+  let truncated = 0;
+  if (total > cap) {
+    for (const i of toolIdx) {
+      if (total <= cap) break;
+      const m = list[i];
+      const c = String(m.content || '');
+      if (c.length <= 2000) continue;
+      const short = c.slice(0, 2000) + '\n…（这条结果太长，后面 ' + (c.length - 2000) + ' 字已省略；需要就看最近的那条或重新调用工具）';
+      total -= c.length - short.length;
+      m.content = short;
+      truncated += 1;
+    }
+  }
+
+  return { compacted: omitted > 0 || truncated > 0, omitted, truncated, chars: total };
+}
+
 /**
  * 跑一轮完整的对话（可能含多次工具调用）。
  *
@@ -276,8 +420,13 @@ function ensureCallId(call, step, i) {
  * @param {Function} [o.onEvent]   过程事件：step / tool:start / tool:done / tool:note
  * @param {AbortSignal} [o.signal] 老大按了停
  * @param {number} [o.maxSteps]    不传 = 不限步（Infinity）。只有自检探针会传。
- * @param {number} [o.timeoutMs]   整轮的时间预算，不传 = TURN_TIMEOUT（90s）。
+ * @param {number} [o.timeoutMs]   整轮的时间预算，不传 = TURN_TIMEOUT（6 分钟）。
  *                                 主动搭话会压到几十秒以内 —— 那是没人看着的时候在跑。
+ * @param {number} [o.maxRetries]  临时故障（429 / 5xx / 断网 / 超时）最多重试几次，默认 2。
+ * @param {number} [o.retryDelayMs] 重试的起始间隔，默认 800ms（指数退避，上限 4s）。
+ * @param {Function} [o.askUser]   ask_user 工具的等待出口 (req)=>Promise<answer>；不接 = 拒绝。
+ * @param {string} [o.tailNote]    每轮追加在**历史之后**的一句系统提示（时间 / 当轮事实）。
+ *                                 不进 system、不进 convo —— 为了保住前缀缓存，见循环里的注释。
  * @param {string[]} [o.toolAllow] 工具白名单（按名字）。不传 = 全部（行为跟以前一致）。
  *                                 主动搭话只给搜索：**没人看着的时候**，能动手的选项每多一个
  *                                 就多一份风险，见 main.js 的 PROACTIVE_TOOLS。
@@ -340,6 +489,9 @@ async function runTurn(o) {
   const toolLog = [];
   const ctx = {
     approve: opts.approve,
+    /* ask_user 的出口：main.js 会把它接到脚边输入条上。
+     * 没接（单测 / 子流程）= tools.js 里如实拒绝，绝不假装问过。 */
+    ask: opts.askUser,
     signal: merged.signal,
     onNote: (t) => emit('tool:note', { text: t }),
   };
@@ -354,6 +506,10 @@ async function runTurn(o) {
   let pendingNudgeMsg = null;    // 推她的具体那句话（不填就走 NUDGE_MESSAGE）
   let nudged = false;            // 推过了就不再推（只推一次，避免反复烧调用）
   let truncatedRetried = false;  // 被 max_tokens 截断后重给的那次机会用掉了没（同样只给一次）
+  let usedComputer = false;      // 这一轮她真的调过 computer（点歪后要不要推她恢复）
+  let recoveryNudged = false;    // 电脑操作失误的恢复提示只推一次
+  let usedFileTool = false;      // 这一轮她真的读过文件（格式读不了时推她换路）
+  let formatRecoveryNudged = false; // 格式恢复提示只推一次
 
   try {
     /* ReAct 主循环：默认不设轮数上限，跑到她不再请求工具为止 */
@@ -403,18 +559,63 @@ async function runTurn(o) {
        * `convo.concat(...)` 是**新数组**，那句提示不会进 `convo`（见文件头那条纪律）。
        * 非收口轮也走 `slice()` 交出去，免得 ask 万一就地改了数组。
        */
-      let messages = isWrapUp ? convo.concat([WRAP_UP_MESSAGE]) : convo.slice();
+      /* 上下文压缩：工具结果越滚越多，不折叠的话下一轮请求会被模型窗口顶回来。
+       * 放在拼接临时提示之前 —— 只动 convo 里的工具结果，临时提示本来就不进 convo。 */
+      const cc = compactConvo(convo, CONTEXT_BUDGET);
+      if (cc.compacted) {
+        emit('tool:note', {
+          text: '上下文快到上限了，较早的工具结果已折叠（' + cc.omitted + ' 条'
+            + (cc.truncated ? '、' + cc.truncated + ' 条截短' : '') + '），最近的保持原样',
+        });
+      }
+
+      /* 请求尾巴（时间 / 当轮提示 / 收口 / 推动），全部只活在这一次请求的副本里。
+       *
+       * ⚠️ 为什么时间不放进 system：DeepSeek 的前缀缓存是逐字节匹配的，
+       *    system 里只要有一行每分钟都在变（【现在】14:03），本次请求与上一轮
+       *    请求的公共前缀就断在那儿 —— 后面那一大段历史明明一个字没变，
+       *    却全部按未命中计费。把会变的东西挪到**历史之后**，system 和旧历史
+       *    就能一直命中；尾巴本来每轮都不同，断在尾巴上是零代价。
+       *    参考 ai-agent 的 prompts/system.ts 第一条硬规则。
+       */
+      let messages = convo.slice();
+      if (opts.tailNote) messages.push({ role: 'user', content: String(opts.tailNote) });
+      if (isWrapUp) messages.push(WRAP_UP_MESSAGE);
       /* 「光说不动」的推动提示：只在这一次请求的副本里，带上就清掉，绝不进 convo */
       if (pendingNudge) {
         pendingNudge = false;
         messages = messages.concat([pendingNudgeMsg || NUDGE_MESSAGE]);
         pendingNudgeMsg = null;
       }
-      const r = await ask({
-        messages,
-        tools: isWrapUp ? null : apiTools,   // 整支摘掉，理由见文件头 ③
-        signal: merged.signal,
-      }) || {};
+
+      /* 临时故障重试：429 / 5xx / 连不上 / 超时，等一会儿再来一次。
+       * 只重试**一个字都没吐出来**的那种 —— 已经流到气泡里的半句话再重发一遍，
+       * 界面上就会重复两遍，比失败一次更难看。鉴权、余额、参数错误不重试。 */
+      const retryBase = Number(opts.retryDelayMs) >= 0 ? Number(opts.retryDelayMs) : 800;
+      const maxRetries = Number.isFinite(Number(opts.maxRetries))
+        ? Math.max(0, Math.floor(Number(opts.maxRetries))) : 2;
+      let r = {};
+      for (let attempt = 0; ; attempt += 1) {
+        r = (await ask({
+          messages,
+          tools: isWrapUp ? null : apiTools,   // 整支摘掉，理由见文件头 ③
+          signal: merged.signal,
+        })) || {};
+        if (!r.error || r.aborted || attempt >= maxRetries) break;
+        if (!TRANSIENT_CODES.has(String((r.error && r.error.code) || ''))) break;
+        if (String(r.text || '').trim()) break;   // 已经吐过字：重试会在气泡里重复
+        if (merged.signal.aborted || (opts.signal && opts.signal.aborted)) break;
+        const wait = Math.min(4000, Math.max(0, retryBase * Math.pow(2, attempt)));
+        emit('tool:note', {
+          text: '接口抖了一下（' + String((r.error && r.error.code) || '错误') + '），'
+            + Math.max(1, Math.round(wait / 1000)) + ' 秒后重试',
+        });
+        await sleep(wait);
+        if (merged.signal.aborted) break;
+      }
+      /* 老大在重试等待期间按了停：这一次要按「取消」交出去，别报成接口错误。
+       * 硬超时（turnCtrl）不走这一条 —— 那要如实说是因为跑太久被掐的。 */
+      if (opts.signal && opts.signal.aborted) r.aborted = true;
 
       /* 她流出来的话先记下 —— 后面任何一条异常出口都靠它兜底 */
       if (r.text) lastText = String(r.text);
@@ -529,7 +730,33 @@ async function runTurn(o) {
           emit('tool:note', { text: '她说已经做完了，但这一轮一个工具都没跑过，让她核实或真的动手' });
           continue;
         }
-
+        /**
+         * ⚠️ 电脑操作点歪 / 窗口被最小化 —— 不能当成任务完成。
+         *
+         * 真实翻车：让她给 QQ 某人发消息，她点偏了、把 QQ 最小化，然后回一句
+         * 「我点歪了」就收工。目标（把消息发出去）根本没达成。
+         *
+         * 判据是「这一轮真的调用过 computer」+「正文像在汇报操作失误」。
+         * 只推一次（recoveryNudged）；推不动就老实交出去，不无限循环。
+         */
+        if (!isWrapUp && !recoveryNudged && usedComputer && looksLikeComputerTrouble(said)) {
+          recoveryNudged = true;
+          pendingNudge = true;
+          pendingNudgeMsg = RECOVERY_MESSAGE;
+          emit('tool:note', { text: '电脑操作点歪/窗口被最小化，推她一次去恢复' });
+          continue;
+        }
+        /**
+         * 「这个格式读不了」——同样不能当成任务完成。
+         * 她应该说清试过什么，并且至少再换一种办法（read_document / 截图 / 能力目录）。
+         */
+        if (!isWrapUp && !formatRecoveryNudged && usedFileTool && looksLikeFormatTrouble(said)) {
+          formatRecoveryNudged = true;
+          pendingNudge = true;
+          pendingNudgeMsg = FORMAT_RECOVERY_MESSAGE;
+          emit('tool:note', { text: '读文件卡在格式上，推她一次去换路（read_document / 看图 / 能力目录）' });
+          continue;
+        }
         return { text: said, steps: iteration, aborted: false, capped: sawWrapUp, wrapUp: isWrapUp, exhausted: false, toolLog, error: null };
       }
 
@@ -564,6 +791,8 @@ async function runTurn(o) {
       for (const call of calls) {
         if (merged.signal.aborted) { stoppedMidway = true; break; }
         const name = call.function.name;
+        if (name === 'computer') usedComputer = true;
+        if (name === 'read_file' || name === 'read_document' || name === 'look_at_image') usedFileTool = true;
         emit('tool:start', { id: call.id, name, args: call.function.arguments });
 
         /* 白名单在**执行侧**再拦一道。模型看不见白名单外的工具，正常不会要；
@@ -649,7 +878,10 @@ async function runTurn(o) {
 }
 
 module.exports = {
-  runTurn, mergeSignals, ensureCallId,
+  runTurn, mergeSignals, ensureCallId, compactConvo,
   MAX_STEPS, TURN_TIMEOUT, SOFT_DEADLINE, WRAPUP_RESERVE, WRAP_UP_MESSAGE, TOOL_TEXT_MAX,
+  CONTEXT_BUDGET, KEEP_RECENT_TOOL,
   NUDGE_MESSAGE, looksLikePromiseOnly, claimsDoneWithoutDoing, CLAIM_DONE_RE,
+  RECOVERY_MESSAGE, looksLikeComputerTrouble,
+  FORMAT_RECOVERY_MESSAGE, looksLikeFormatTrouble,
 };

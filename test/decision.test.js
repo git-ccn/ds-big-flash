@@ -1,15 +1,17 @@
-/* 【自己拍板】那一段的单测：不联网、不起 Electron，直接把提示词拉出来看。
+/* 【基础契约 + 默认风格】的单测：不联网、不起 Electron，直接把提示词拉出来看。
  *
- * 这一段是 2026-08 按老大原话加的 ——「不想着给我解决问题，总是把问题抛给我」。
- * 病根是三处措辞互相打架，所以这组断言盯的也正是那三处：
- *   ① butler 人设里的「先确认再动手」—— 不许回来；
- *   ② CHAT_RHYTHM 里「抛一个具体的小问题」—— 必须限定成只顾闲聊；
- *   ③ 示范里那句「你要不要先扫一眼再定」—— 不许回来。
- * 再加一条底线：四类例外（花钱 / 删除 / 线上 / 真歧义）必须一条不少。
- * 少了它们，她就不只是「敢拍板」，而是敢动钱和删东西了。
+ * 2026-11 精简：system 只留四层 —— **人格 + 情绪 + 基础契约 + 默认风格**（外加一行环境）。
+ * 工具怎么用全部下沉到 agent/tools.js 的 description；system 因此从 ~5.2k 字降到 ~1.8k。
  *
- * ⚠ 为什么这几条要钉死而不是靠人眼：提示词是十几段拼起来的，
- * 谁改别处顺手删一行，表现是「她好像又开始问了」，一两周都未必有人发现。
+ * 这组断言守的是「精简之后行为没丢」：
+ *   A. 人格、情绪、契约都在；旧的长工具段 / 【自己拍板】/【怎么接话】已经不在 system 里
+ *   B. 四类不可逆例外（花钱 / 删除 / 线上 / 猜错会造成不可逆后果）一条不少
+ *   C. 五句典型反问仍然被点名禁止；「我没把握」不是问的理由
+ *   D. 接话节奏还在（别当答录机 / 留话头 / 不许用客套话收尾 / 干活轮不甩问句）
+ *   E. 工具细节确实搬到了 tool description 里（不是删了）
+ *   F. 工作区只留一行【环境】；没设就整段省略
+ *   G. 长度明显变短，基础契约本身没有被稀释
+ *   H. 动态内容（时间）仍然可以移出 system（前缀缓存）
  *
  * 跑法：node test/decision.test.js
  */
@@ -38,6 +40,7 @@ Module._load = function (req) {
 };
 
 const dsai = require('../deepseek.js');
+const tools = require('../agent/tools.js');
 
 let bad = 0;
 let total = 0;
@@ -53,85 +56,105 @@ const build = (id) => {
   return dsai.systemPrompt({ active: false, workspace: WS });
 };
 const warm = build('warm');
+const empty = dsai.systemPrompt({ active: false, workspace: '' });
 
-/* ------------------------------------------------- A. 三处病根都不许回来 */
+/* --------------------------------- A. 四层结构在，旧的长段不在 */
 {
-  ok('接话节奏里，「抛具体小问题」被限定成只顾闲聊', warm.indexOf('**只管闲聊**') >= 0);
-  ok('干活那一轮明确不许用问句收尾', warm.indexOf('不许用问句收尾') >= 0);
-  ok('干活轮那条点了「你要不要先看看」这类', warm.indexOf('你要不要先看看') >= 0);
-  ok('示范里那句请示不见了', warm.indexOf('你要不要先扫一眼') < 0);
-  ok('示范换成直接交代（而且承诺回滚）', warm.indexOf('看着不对我马上回滚') >= 0);
-  /* 每一套人格都不许再有「先确认再动手」 */
-  const list = dsai.personaList();
-  list.forEach((p) => {
+  ok('以人格开头', warm.indexOf('你是「DS鲸鱼娘」') === 0, warm.slice(0, 30));
+  ok('情绪标记规则还在', warm.indexOf('【情绪标记规则') >= 0);
+  ok('基础契约在', warm.indexOf('【基础契约】') >= 0);
+  ok('默认风格在', warm.indexOf('【默认风格】') >= 0);
+  ok('旧的【自己拍板】段已经并进契约（不再单独出现）', warm.indexOf('【自己拍板') < 0);
+  ok('旧的【怎么接话】段已经并进默认风格（不再单独出现）', warm.indexOf('【怎么接话') < 0);
+  ok('旧的长工具段【动手能力】不再进 system', warm.indexOf('【动手能力') < 0);
+  ok('旧的「先确认再动手」没有回来', warm.indexOf('先确认再动手') < 0);
+  /* 每一套人格都要有契约和风格 */
+  dsai.personaList().forEach((p) => {
     const t = build(p.id);
-    ok(p.label + '：没有「先确认再动手」', t.indexOf('先确认再动手') < 0);
-    ok(p.label + '：有【自己拍板】那一段', t.indexOf('【自己拍板') >= 0);
+    ok(p.label + '：有基础契约', t.indexOf('【基础契约】') >= 0);
+    ok(p.label + '：有默认风格', t.indexOf('【默认风格】') >= 0);
   });
 }
 
-/* --------------------------------------------- B. 四类例外一条都不能少 */
+/* --------------------------------- B. 四类不可逆例外一条都不能少 */
 {
-  ok('例外①：花钱 / 账号密钥', /要花钱/.test(warm) && /账号或密钥/.test(warm));
-  ok('例外②：删东西 / 覆盖没备份的', /要删他的东西/.test(warm) && /覆盖没有备份的重要文件/.test(warm));
+  ok('例外①：花钱', /花钱/.test(warm));
+  ok('例外②：删他的东西 / 覆盖没备份的重要文件', /删他的东西/.test(warm) && /覆盖没备份的重要文件/.test(warm));
   ok('例外③：线上 / 生产环境', /线上 \/ 生产环境/.test(warm));
-  ok('例外④：真的两种意思（而不是没把握）', /两种完全不同的意思/.test(warm));
+  ok('例外④：猜错会造成不可逆后果的关键选择', /猜错会造成不可逆后果/.test(warm));
   ok('明写「我没把握」不算理由', /我没把握/.test(warm) && /不是问的理由/.test(warm));
-  ok('点了先试一下再说', warm.indexOf('先试一下的理由') >= 0);
+  ok('点了先试一下再说', /先试一下的理由/.test(warm));
 }
 
-/* ------------------------------------- C. 五种典型反问被逐一点名禁止 */
+/* --------------------------------- C. 五种典型反问仍然被点名禁止 */
 {
   const forbids = [
-    ['想让我用 A 还是 B', warm.indexOf('你想让我用 A 还是 B') >= 0],
-    ['要不要我帮你做 X', warm.indexOf('要不要我帮你做 X') >= 0],
-    ['你能告诉我 XX 吗', warm.indexOf('你能告诉我 XX 吗') >= 0],
-    ['我需要更多信息', warm.indexOf('我需要更多信息') >= 0],
-    ['你希望我怎么处理', warm.indexOf('你希望我怎么处理') >= 0],
+    '你想让我用 A 还是 B',
+    '要不要我帮你做 X',
+    '你能告诉我 XX 吗',
+    '我需要更多信息',
+    '你希望我怎么处理',
   ];
-  forbids.forEach(([n, hit]) => ok('点名禁掉反问：' + n, hit));
-  ok('每种反问都配了「那该怎么做」', /自己挑更合适的那个/.test(warm) && /先自己查/.test(warm) && /先按最合理的假设动手试一轮/.test(warm));
+  forbids.forEach((s) => ok('点名禁掉反问：' + s, warm.indexOf(s) >= 0));
+  ok('不在四类里的自己定', /不在那四类里的，自己定/.test(warm));
 }
 
-/* ------------------------------------------- D. 位置与顺序（前缀缓存 + 语义） */
+/* --------------------------------- D. 接话节奏还在（人格情绪的一部分） */
 {
-  const iDecide = warm.indexOf('【自己拍板');
-  const iRhythm = warm.indexOf('【怎么接话');
-  /* lastIndexOf：正文里有一句「日期照提示词末尾【现在】那行里的来」，
-     indexOf 先撞上的是那句引用，不是末尾真正那一行。 */
-  const iNow = warm.lastIndexOf('【现在】');
-  ok('【自己拍板】在【怎么接话】之前', iDecide >= 0 && iRhythm > iDecide);
-  ok('两者都在【现在】之前（时间每次现算，放最后才不砸前缀缓存）', iNow > iRhythm, iDecide + ',' + iRhythm + ',' + iNow);
-  ok('提示词还是以人格开头（没被新段挤到最前）', warm.indexOf('你是「DS鲸鱼娘」') === 0);
-  ok('末尾仍然是【现在】（nowLine 最后一格）', /【现在】[\s\S]*问日期就看这里/.test(warm.slice(-120)), warm.slice(-80));
+  ok('别当答录机', /别当答录机/.test(warm));
+  ok('留个话头，把话递回去', /留个话头/.test(warm));
+  ok('别每次都提问 / 别连着两轮问号', /别每次都提问/.test(warm) && /问号结尾/.test(warm));
+  ok('不许用客套话收尾', /不许用「好的/.test(warm));
+  ok('干活轮不甩问句', /不甩问句/.test(warm) && /用陈述句/.test(warm));
+  ok('他不想聊就别硬追', /别硬追/.test(warm));
 }
 
-/* --------------------------------- E. 新工具在她的视野里（两处都要提到） */
+/* --------------------------------- E. 工具细节确实搬进了 tool description */
 {
-  ok('工具清单里说了列目录', warm.indexOf('**列目录**') >= 0);
-  ok('工具清单里说了精确改一处', warm.indexOf('精确改文件里的一处') >= 0);
-  ok('规则里叫她先 list_dir 再动手（别猜路径）', warm.indexOf('先用 list_dir 看一眼') >= 0);
-  ok('规则里叫她用 edit_file 别整份重写', warm.indexOf('edit_file 精确改那一处') >= 0);
-  ok('写明 list_dir 的用途是「不知道叫什么」', /不知道文件叫什么/.test(warm));
+  const desc = (name) => (tools.byName(name) || {}).description || '';
+  ok('system 里不再出现工具名', !/(find_files|search_files|read_file|edit_file|write_file|run_command|screenshot|look_at_image|list_dir)/.test(warm), warm);
+  ok('find_files 描述里教了「不确定文件叫什么」', /文件叫什么/.test(desc('find_files')));
+  ok('search_files 描述里教了按正则搜', /正则/.test(desc('search_files')));
+  ok('read_file 描述里教了 offset/limit', /offset/.test(desc('read_file')) && /limit/.test(desc('read_file')));
+  ok('edit_file 描述里叫住她别整份重写', /不要用 write_file 把整个文件重写一遍/.test(desc('edit_file')));
+  ok('write_file 描述里写了「她给的」交付规则', /她给的/.test(desc('write_file')));
+  ok('run_command 描述里写了 cwd', /cwd/.test(desc('run_command')));
+  ok('run_command 描述里写了删除也走它', /要删东西也用它/.test(desc('run_command')));
+  ok('screenshot 描述里写了截完直接看', /截完直接看/.test(desc('screenshot')));
+  ok('look_at_image 描述里写了只能要文件路径', /文件路径/.test(desc('look_at_image')));
 }
 
-/* --------------------------- F. 没设工作区时：该省的省、该留的留 */
+/* --------------------------------- F. 工作区只留一行环境 */
 {
-  const empty = dsai.systemPrompt({ active: false, workspace: '' });
-  ok('空工作区：交付那一段整段省略', empty.indexOf('== 东西放哪儿') < 0);
-  ok('空工作区：【自己拍板】照样在（它跟工作区无关）', empty.indexOf('【自己拍板') >= 0);
-  ok('空工作区：比有工作区短（没有路径和交付段）', empty.length < warm.length, empty.length + ' vs ' + warm.length);
+  ok('有工作区：写明了路径', warm.indexOf(WS) >= 0, warm.slice(-300));
+  ok('有工作区：有【环境】', warm.indexOf('【环境】') >= 0);
+  ok('空工作区：没有【环境】', empty.indexOf('【环境】') < 0);
+  ok('空工作区：没有路径', empty.indexOf(WS) < 0);
+  ok('空工作区：契约照样在（它跟工作区无关）', empty.indexOf('【基础契约】') >= 0);
+  ok('有工作区比没工作区长（只差环境那一行）', warm.length > empty.length, warm.length + ' vs ' + empty.length);
+  ok('只差一行，不是差一大段', warm.length - empty.length < 120, String(warm.length - empty.length));
 }
 
-/* ------------------------------------------------ G. 长度没失控 */
+/* --------------------------------- G. 长度：明显变短，契约没被稀释 */
 {
-  ok('整份提示词在 7000 字以内（别一路膨胀下去）', warm.length < 7000, warm.length + ' 字');
-  ok('【自己拍板】那段在 200~700 字之间（太短没约束力，太长稀释别处）', (() => {
-    const a = warm.indexOf('【自己拍板');
-    const b = warm.indexOf('【怎么接话');
-    const len = b - a;
-    return len > 200 && len < 700;
-  })(), String(warm.indexOf('【怎么接话') - warm.indexOf('【自己拍板')));
+  ok('整份 system 在 4000 字以内（精简后应该 ~1.8k）', warm.length < 4000, warm.length + ' 字');
+  const a = warm.indexOf('【基础契约】');
+  const b = warm.indexOf('【默认风格】');
+  const len = b - a;
+  ok('基础契约在 400~1600 字之间（够约束，又不臃肿）', len > 400 && len < 1600, len + ' 字');
+  ok('默认风格在 200~1000 字之间', (warm.length - b) > 200 && (warm.length - b) < 1000, (warm.length - b) + ' 字');
+}
+
+/* --------------------------- H. 动态内容移出 system（前缀缓存，参考 ai-agent） */
+{
+  /* 提示词正文里可能还有「【现在】」这个词的引用 —— 要查的是**真正的时间行**。 */
+  const TIME_LINE = /【现在】\s*\d{4}\s*年/;
+  dsai.setPersona('warm');   // 和 warm 用同一个人格，长度才可比
+  const stable = dsai.systemPrompt({ active: false, workspace: WS, includeNow: false });
+  ok('includeNow:false 时 system 里没有真正的时间行', !TIME_LINE.test(stable), stable.slice(-80));
+  ok('默认仍然带时间行（老调用方 / 单测不变）', TIME_LINE.test(warm));
+  ok('nowLine() 仍然给得出时间', TIME_LINE.test(dsai.nowLine()));
+  ok('稳定的 system 比默认短（只少了时间那一行）', stable.length < warm.length, stable.length + ' vs ' + warm.length);
 }
 
 try { fs.rmSync(TMP, { recursive: true, force: true }); } catch (e) {}

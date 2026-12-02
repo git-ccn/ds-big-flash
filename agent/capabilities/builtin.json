@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "id": "read_document",
+      "title": "读 PDF / Word / PPT / Excel",
+      "kind": "builtin",
+      "solves": [
+        "读文字版 PDF",
+        "读 docx / pptx / xlsx",
+        "把 Office 文档转成文字"
+      ],
+      "tags": ["pdf", "word", "excel", "ppt", "office", "document", "docx", "xlsx", "pptx"],
+      "tools": ["read_document"],
+      "risk": "low"
+    },
+    {
+      "id": "computer",
+      "title": "操作电脑（窗口 / 鼠标 / 键盘）",
+      "kind": "builtin",
+      "solves": [
+        "打开软件",
+        "切换窗口",
+        "点按钮 / 填表",
+        "操作桌面应用"
+      ],
+      "tags": ["desktop", "gui", "mouse", "keyboard", "window", "app"],
+      "tools": ["computer"],
+      "risk": "low"
+    },
+    {
+      "id": "open_url",
+      "title": "在默认浏览器打开网址",
+      "kind": "builtin",
+      "solves": ["打开网页", "在浏览器打开链接"],
+      "tags": ["browser", "url", "open", "web"],
+      "tools": ["open_url"],
+      "risk": "low"
+    },
+    {
+      "id": "web_search",
+      "title": "联网搜索 / 打开网页读正文",
+      "kind": "builtin",
+      "solves": ["查资料", "搜实时信息", "打开网址看内容"],
+      "tags": ["search", "web", "fetch", "internet"],
+      "tools": ["web_search", "web_fetch"],
+      "risk": "low"
+    },
+    {
+      "id": "screenshot",
+      "title": "截屏 / 看图片",
+      "kind": "builtin",
+      "solves": ["看屏幕", "看截图", "识别图片里的文字"],
+      "tags": ["screenshot", "image", "vision", "ocr"],
+      "tools": ["screenshot", "look_at_image"],
+      "risk": "low"
+    }
+  ]
+}

@@ -99,7 +99,7 @@ const DENY_UNDER = new Set(['appdata', '.ssh', '.gnupg', 'ntuser.dat', 'ntuser.i
 /* cmd 内置命令：没有对应的 exe，必须走 shellwrap 才跑得起来。
  * 这份名单同时也是**白名单** —— 不在里面的东西绝不会被塞进 cmd。 */
 const CMD_BUILTIN = new Set([
-  'dir', 'type', 'echo', 'ver', 'vol', 'date', 'time', 'cls',
+  'dir', 'type', 'echo', 'ver', 'vol', 'date', 'time', 'cls', 'set',
   'mkdir', 'md', 'copy', 'move', 'del', 'erase', 'rd', 'rmdir',
 ]);
 
@@ -138,10 +138,11 @@ const HARD_BLOCK = new Set([
   'cipher', 'cacls', 'icacls', 'takeown', 'attrib', 'subinacl',
   // 计划任务 / 服务 / 账户 / 网络配置
   'schtasks', 'sc', 'net', 'net1', 'wmic', 'netsh',
-  // 起 shell / 执行任意脚本 / 下载器
+  // 起 shell / 执行任意脚本
+  // ⚠️ curl / wget 2026-11 从硬拦降到 medium：它们能下载、能发请求，但不至于
+  //    像 format / reg 一样一碰就回不来。需要用时让老大点一次头即可。
   'cmd', 'wscript', 'cscript', 'mshta',
   'rundll32', 'regsvr32', 'msiexec', 'bitsadmin', 'certutil',
-  'curl', 'wget',
   // 进程终止：她能把自己这个桌面外壳一起 kill 掉
   'taskkill', 'tskill', 'pkill', 'killall',
 ]);
@@ -285,6 +286,18 @@ const READONLY = {
   ver: () => true,
   vol: () => true,
   cls: () => true,
+  set: () => true,          // 只打印环境变量（buildEnv 白名单里没有 key）
+  /* 常用只读查询：2026-11 按「命令行的限制别太多」放开的一批。
+   * 它们只读、不写盘、不起别的进程 —— 慢的由 20 秒超时兜底。 */
+  findstr: (a) => a.length >= 1,
+  find: (a) => a.length >= 1,
+  tree: () => true,
+  more: (a) => a.length >= 1,
+  fc: (a) => a.length >= 2,
+  ping: (a) => a.length >= 1,
+  nslookup: (a) => a.length >= 1,
+  netstat: () => true,
+  tracert: (a) => a.length >= 1,
   date: (a) => a.length === 0,                            // date 带参数会改系统时间
   time: (a) => a.length === 0,
   where: () => true,
@@ -446,6 +459,38 @@ function classify(cmd, ctx) {
     }
 
     return { risk: 'medium', why: 'powershell（没带 -Command / -File）', mode };
+  }
+
+  /* ---------------------------------------------------- explorer / start
+   * explorer：打开文件夹 / 网址是低风险的窗口动作；打开文件会交给系统默认程序，
+   * 可能执行 .exe，所以仍然 medium（问一次）。
+   * start：只放行“打开一个 http(s) 网址”（tools.js 会直接走 open_url）；
+   * 其余形式等于任意程序启动器，仍然拦。 */
+  if (name === 'explorer') {
+    const target = args.find((x) => x && !/^[/-]/.test(x)) || '';
+    if (!target) return { risk: 'low', why: '打开资源管理器', mode };
+    if (/^https?:\/\//i.test(target)) return { risk: 'low', why: '在默认浏览器里打开网址', mode };
+    const abs = path.resolve(cwd, target);
+    try {
+      if (fs.statSync(abs).isDirectory()) return { risk: 'low', why: '打开文件夹', mode };
+    } catch (e) { /* 不存在就按未知目标处理 */ }
+    return { risk: 'medium', why: 'explorer 打开文件 / 未知目标（会交给系统默认程序）', mode };
+  }
+
+  if (name === 'start') {
+    /* 只放行“打开一个网址”：`start https://…` 或 cmd 常见的 `start "" "https://…"` */
+    const urlArgs = args.filter((a) => /^https?:\/\//i.test(a));
+    const others = args.filter((a) => a !== '' && !/^https?:\/\//i.test(a));
+    if (urlArgs.length === 1 && others.length === 0) {
+      return { risk: 'low', why: '在默认浏览器里打开网址', mode };
+    }
+    return no('start 可以启动任意程序；打开网页用 open_url（或 start 一个 http(s) 网址），启动程序请直接写程序名');
+  }
+
+  /* curl / wget：从硬拦降到“问一次”。它们能下载、能发请求，但不至于像 format
+   * 一样一碰就回不来 —— 需要用时让老大点头，而不是直接判死。 */
+  if (name === 'curl' || name === 'wget') {
+    return { risk: 'medium', why: '联网下载 / 发送请求（会碰网络和磁盘）', mode };
   }
 
   if (DEL_LIKE.has(name)) {

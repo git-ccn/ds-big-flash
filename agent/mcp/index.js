@@ -218,9 +218,9 @@ class McpHub {
     const list = Array.from(this.clients.values());
     this.clients.clear();
     this.tools = [];
-    for (let i = 0; i < list.length; i++) {
-      try { await list[i].close(); } catch (e) { /* 收尾失败不重要 */ }
-    }
+    /* 并发收：close 的第一件事是同步 spawn taskkill，串行会让应用退出时
+     * 只来得及收掉第一个 server。 */
+    await Promise.all(list.map((c) => c.close().catch(() => null)));
   }
 }
 

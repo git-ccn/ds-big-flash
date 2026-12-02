@@ -136,6 +136,30 @@ function actLine(name, rawArgs) {
     return build('我翻一下文件', '看完了', '没翻成');
   }
 
+  if (full === 'find_files' || short === 'find_files') {
+    const p = clean(pickFirst(args, ['pattern', 'glob', 'name', 'path']), 18);
+    if (p) return build('我找一下 ' + p, '找到了', '没找到');
+    return build('我找一下文件', '找到了', '没找到');
+  }
+
+  if (full === 'search_files' || short === 'search_files') {
+    const q = clean(pickFirst(args, ['pattern', 'query', 'q', 'keyword']), 14);
+    if (q) return build('我搜一下代码「' + q + '」', '搜到了', '没搜到');
+    return build('我搜一下代码', '搜到了', '没搜到');
+  }
+
+  if (full === 'list_dir' || short === 'list_dir') {
+    const d = baseName(pickFirst(args, ['path', 'dir', 'directory', 'target']));
+    if (d && d !== '.' && d !== '..') return build('我看看 ' + d, '看完了', '没看成');
+    return build('我看看目录', '看完了', '没看成');
+  }
+
+  if (full === 'edit_file' || short === 'edit_file') {
+    const f = baseName(pickFirst(args, ['path', 'file_path', 'file', 'filename', 'target']));
+    if (f) return build('我改一下 ' + f, f + ' 改好了', f + ' 没改成');
+    return build('我改一下文件', '改好了', '没改成');
+  }
+
   if (full === 'write_file' || short === 'write_file') {
     const f = baseName(pickFirst(args, ['path', 'file_path', 'file', 'filename', 'target']));
     if (f) return build('我在写 ' + f, f + ' 写好了', f + ' 没写成');
@@ -160,6 +184,41 @@ function actLine(name, rawArgs) {
     return build('我打开个网页看看', '看完了', '没打开');
   }
 
+  if (full === 'open_url' || short === 'open_url') {
+    const s = siteOf(pickFirst(args, ['url', 'href', 'link']));
+    if (s) return build('我在浏览器打开 ' + s, '打开了', '没打开');
+    return build('我打开个网页', '打开了', '没打开');
+  }
+
+  if (full === 'computer' || short === 'computer') {
+    const action = clean(pickFirst(args, ['action']), 20);
+    const target = clean(pickFirst(args, ['window', 'name', 'keys', 'text']), 14);
+    const map = {
+      list_windows: ['我看看有哪些窗口', '看完了', '没看成'],
+      focus_window: ['我切到 ' + (target || '那个窗口'), '切好了', '没切成'],
+      launch_app: ['我打开 ' + (target || '个软件'), '打开了', '没打开'],
+      ui_tree: ['我看看界面', '看完了', '没看成'],
+      ui_click: ['我点一下 ' + (target || '那个控件'), '点好了', '没点成'],
+      ui_set_text: ['我填一下 ' + (target || '输入框'), '填好了', '没填成'],
+      type_text: ['我打字', '打好了', '没打成'],
+      press_key: ['我按 ' + (target || '个键'), '按好了', '没按成'],
+      click: ['我点一下屏幕', '点好了', '没点成'],
+      move: ['我移一下鼠标', '好了', '没动成'],
+      scroll: ['我滚一下', '好了', '没滚成'],
+      drag: ['我拖一下', '好了', '没拖成'],
+      screen_info: ['我看看屏幕信息', '看完了', '没看成'],
+      wait: ['我等一下', '好了', '没等到'],
+    };
+    const m = map[action] || ['我操作一下电脑', '好了', '没成'];
+    return build(m[0], m[1], m[2]);
+  }
+
+  if (full === 'copy_file' || short === 'copy_file') {
+    const f = baseName(pickFirst(args, ['from', 'path', 'file']));
+    if (f) return build('我存一下 ' + f, f + ' 存好了', f + ' 没存成');
+    return build('我存个文件', '存好了', '没存成');
+  }
+
   if (full === 'screenshot' || short === 'screenshot') {
     const d = clean(pickFirst(args, ['display', 'screen', 'monitor']), 6);
     if (d) return build('我看看你屏幕（' + d + '）', '看完了', '没看清');
@@ -170,6 +229,16 @@ function actLine(name, rawArgs) {
     const f = baseName(pickFirst(args, ['path', 'file_path', 'file', 'image', 'filename']));
     if (f) return build('我仔细看看 ' + f, f + ' 看过了', f + ' 看不清');
     return build('我仔细看看这张图', '看过了', '看不清');
+  }
+
+  if (full === 'remember' || short === 'remember') {
+    return build('我记一下', '记下了', '没记住');
+  }
+
+  if (full === 'ask_user' || short === 'ask_user') {
+    const q = clean(pickFirst(args, ['question', 'q']), 14);
+    if (q) return build('我问问你：' + q, '你回话了', '没等到你回话');
+    return build('我问问你', '你回话了', '没等到你回话');
   }
   /* 未知工具（含 MCP）：退回「我调一下 xxx」，至少让人知道她没卡住 */
   const label = clean(short || '工具', 14);

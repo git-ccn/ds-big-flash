@@ -33,11 +33,20 @@ const { createBubbleGate } = require('./agent/bubble-gate');
 const actionLine = require('./agent/action-line');
 /* 聊天式审批：把老大的一句人话判成 给 / 不给 / 这类都行（见 agent/approve-reply.js） */
 const approveReply = require('./agent/approve-reply');
+/* ask_user：把老大的回答解析成"选了哪个/自己写了什么"（纯函数，见 agent/ask-answer.js） */
+const askAnswer = require('./agent/ask-answer');
 /* MCP：把**别的进程**的工具接进来（见 agent/mcp/）。配置是 agent/mcp.config.json —— 别改成 mcp.json，会和 agent/mcp/ 目录抢 require 解析 */
 const agentMcp = require('./agent/mcp');
 /* 长期记忆：跨会话把历史存下来 + 自动压缩（见 agent/memory.js）。纯 node，不碰 electron */
 const agentMemory = require('./agent/memory');
 const historyWindow = require('./agent/history-window');
+/* 电脑操作桥：窗口 / 鼠标 / 键盘 / UI Automation（Node → PowerShell 固定脚本） */
+const agentComputer = require('./agent/computer');
+/* PDF 文字层：pdftotext 优先，Chromium 阅读器兜底 */
+const agentPdfText = require('./agent/pdf-text');
+/* 能力目录 + 网关：长尾 MCP 不进 tools 数组，按需挂载 */
+const capCatalogLib = require('./agent/capabilities/catalog');
+const capGatewayLib = require('./agent/capabilities/gateway');
 /* 截图存盘 / 清理（纯文件逻辑，不碰 electron）与看图（走 deepseek-flash，见文件头实测记录） */
 const agentShot = require('./agent/shot');
 const agentVision = require('./agent/vision');
@@ -158,6 +167,9 @@ const DEFAULT_CFG = {
    *   'open'   —— 不问，也不拦。连 format / taskkill / 通配符删除 / 盘符根 都照样跑。
    * 落盘是刻意的：这是老大自己按下的开关，重启应该还是他选的那一档。 */
   approveMode: 'normal',
+  /* 操作电脑（鼠标 / 键盘 / 窗口 / 控件）。默认关 —— 打开后她能自动点你屏幕上的
+     任何东西、往任何输入框里打字。这是老大自己在菜单里按下的开关，落盘记住。 */
+  computerUse: false,
   /* 主动搭话：没事也自己凑过来说两句。老大要的「活人感」就在这一项 ——
      以前她只有被问才回，安静得像张会呼吸的壁纸。
      静音时段刻意不给界面调：调错了她会变得很烦，而嫌烦的人不会去翻
@@ -398,6 +410,8 @@ let chatBusy = false;
 let chatAbort = null;             // 本轮对话的 AbortController（点停 / 超时都掐它）
 let history = [];                 // 只存正文，system 每次现拼
 let mem = null;                   // 长期记忆（whenReady 里才有 userData 目录）
+let capGateway = null;            // 能力网关（whenReady 里建，userData 里存本地目录）
+let mcpHub = null;                // 启动时连的 MCP（my-websearch 等），退出时要整棵树收掉
 let compacting = null;            // 正在压缩的 Promise（并发守卫，见 scheduleCompact）
 let compactPending = false;       // 压缩被推迟过，闲下来要补一次
 let lastMoodAt = 0;
@@ -995,9 +1009,9 @@ function createSayWin() {
   sayWin.on('blur', () => {
     if (!sayWin || sayWin.isDestroyed() || !sayWin.isVisible()) return;
     if (Date.now() - sayShownAt < SAY_BLUR_GRACE) return;
-    /* 正在等她点头：这一条不能因为「点了别处」就收走 ——
+    /* 正在等她点头 / 等老大选方案：这一条不能因为「点了别处」就收走 ——
        一藏，老大就没地方回话，气泡还钉在那儿不下来。 */
-    if (pendingApprove) return;
+    if (pendingApprove || pendingAsk) return;
     sayWin.hide();
   });
   sayWin.on('closed', () => { sayWin = null; });
@@ -1025,9 +1039,9 @@ async function sayOpen() {
 }
 
 function sayHide() {
-  /* 审批期间不许收：这一条是老大唯一能回话的地方（Esc / 点别处都会走到这儿）。
-     收走之后气泡还钉在「等你点头」，他就只能干等五分钟超时了。 */
-  if (pendingApprove) return;
+  /* 审批 / 选择期间不许收：这一条是老大唯一能回话的地方（Esc / 点别处都会走到这儿）。
+     收走之后气泡还钉在「等你回答」，他就只能干等超时了。 */
+  if (pendingApprove || pendingAsk) return;
   if (sayWin && !sayWin.isDestroyed()) sayWin.hide();
 }
 
@@ -1978,7 +1992,7 @@ async function proactiveSpeak(kind) {
 
 /* 主动轮的 system：人格 → 她记得的事 → 「这会儿你也能自己动手」。
  *
- * 为什么还是**不给完整的 toolProtocol**：那 21 条讲的几乎全是「老大问了你该怎么查」
+ * 为什么还是**不给完整的基础契约**：那几条讲的几乎全是「老大问了你该怎么查」
  * 「不许反问、先搜一轮」这类规矩，在没人问的场景里一句都对不上 —— 喂进去只会把她
  * 摆成「等着被提问」的姿势。所以只用 dsai.proactiveToolHint() 补最短的一段：
  * 能搜、搜只有什么目的、没搜到不许装作搜到。
@@ -2371,19 +2385,19 @@ async function runProactiveProbe() {
   const okMsgs = msgs[0] && msgs[0].role === 'system' && sysLen > 200
     && lastMsg.role === 'user' && String(lastMsg.content).indexOf('【自主开口】') === 0
     && msgs.every((m) => m && typeof m.content === 'string' && m.content);
-  /* 工具那一段：要**有**主动轮专用的那一小段，要**没有**完整的 toolProtocol。
+  /* 工具那一段：要**有**主动轮专用的那一小段，要**没有**完整的对话契约。
      前者缺了她不知道自己能搜（搜了也不会说、或者干脆不提）；后者混进来会把她
-     摆成「等着被提问」的姿势 —— 那 21 条讲的几乎全是回应式的规矩。
-     这两句以前只打印不断言，于是「不小心把整段工具规则拼进 system」谁也发现不了。 */
+     摆成「等着被提问」的姿势 —— 那套基础契约讲的几乎全是回应式的规矩。
+     这两句以前只打印不断言，于是「不小心把整段契约拼进 system」谁也发现不了。 */
   const sysTxt = String((msgs[0] && msgs[0].content) || '');
   const hasHint = sysTxt.indexOf('这会儿你也能自己动手') >= 0;
-  const hasFullProtocol = sysTxt.indexOf('什么时候该用工具') >= 0;
-  const okToolHint = hasHint && !hasFullProtocol;
+  const hasFullContract = sysTxt.indexOf('【基础契约】') >= 0;
+  const okToolHint = hasHint && !hasFullContract;
   if (!okMsgs || !okToolHint) pass = -1;
   console.log('[proactive-probe] ' + ((okMsgs && okToolHint) ? 'pass ' : 'FAIL ')
     + '10. 送模型的消息形状：' + msgs.map((m) => m.role + '/' + m.content.length).join(' ')
     + '｜主动轮那段工具说明' + (hasHint ? '在' : '**缺了**')
-    + '｜完整 toolProtocol ' + (hasFullProtocol ? '**混进来了（不该有）**' : '没混进来（对）'));
+    + '｜完整基础契约 ' + (hasFullContract ? '**混进来了（不该有）**' : '没混进来（对）'));
 
   /* ④ 诊断那条路自己也得能跑：它要是坏了，老大连「为什么不说」都问不出来。
      只验文本，不弹框（弹框会卡在这里等点确定）。 */
@@ -2574,9 +2588,18 @@ const AGENT_SHOW_DELAY_MS = 350;
  */
 const APPROVE_WAIT_MS = 5 * 60 * 1000;   // 等老大回话最多等多久
 
+/* ask_user 等多久。比审批短：审批问的是"要不要"，他不回就什么都不发生；
+ * 选择问的是"A 还是 B"，他不回她得**自己接着干**，不能把一整轮耗在等待上。
+ * 两分钟足够一个在电脑前的人做选择；不在的人回来时她也已经按最合理的做了，
+ * 并在结果里说清楚"这一步是我替你定的"。 */
+const ASK_WAIT_MS = 2 * 60 * 1000;
+
 /* 当前挂着的那一问。同一时刻只允许一个：
    要是并行两个，老大一句「给」到底批的是哪一条就说不清了。 */
 let pendingApprove = null;   // { req, key, resolve, timer }
+/* ask_user 挂起的那一问。和 pendingApprove 互斥：一轮里要么在等审批，
+ * 要么在等选择，工具是串行跑的，不会同时出现。 */
+let pendingAsk = null;       // { req, resolve, timer }
 
 /* 「这一轮这类都行」记住的是**一类**命令，不是这一条。
  * 一轮 = 一次对话，agentTurn 开头会清空 —— 所以它不会变成永久后门。
@@ -2657,6 +2680,84 @@ function tryAnswerApprove(text) {
   return { ok: false, reason: 'unclear' };
 }
 
+/* ------------------------------------------------------------ ask_user 挂起
+ * 参考 ai-agent 的 ask_user：模型主动调用，这一轮停在半路等老大在输入条里回话，
+ * 回答作为 tool 结果回到模型手里，循环继续 —— 和审批共用同一套气泡/输入条，
+ * 但语义完全不同：审批是「允不允许」，这里是「A 还是 B」。
+ */
+function askUserQuestion(req) {
+  /* 理论上不会和审批同时挂起（工具串行执行）；真撞上先把旧的收掉 */
+  if (pendingApprove) settleApprove(false, '先回答这个问题');
+  if (pendingAsk) settleAsk({ kind: 'aborted' }, '');
+
+  /* 还没开问这一轮就已经被停了 / 超时了：不要再弹气泡、不要再等 */
+  if (req.signal && req.signal.aborted) return Promise.resolve({ kind: 'aborted' });
+
+  return new Promise((resolve) => {
+    pendingAsk = { req, resolve, timer: null, onAbort: null };
+
+    /* 1. 气泡里把问题钉住。带编号，老大回「1」就行 */
+    bubbleAsk(askAnswer.formatQuestion(req.question, req.options));
+
+    /* 2. 脚边输入条翻出来 —— 这是他唯一能回话的地方 */
+    sayOpen().then(() => {
+      if (!pendingAsk) return;
+      saySend('say:state', { busy: true, ask: true, note: '回数字选一个，或直接说你的想法' });
+    }).catch(() => {});
+
+    /* 3. 这一轮被停 / 硬超时：立刻收掉这一问，不能干等自己的 2 分钟计时器 */
+    if (req.signal && typeof req.signal.addEventListener === 'function') {
+      pendingAsk.onAbort = () => settleAsk({ kind: 'aborted' }, '停下了');
+      req.signal.addEventListener('abort', pendingAsk.onAbort, { once: true });
+    }
+
+    /* 4. 不能无限等：她正卡在 await 上，而这一轮还有活在后面 */
+    pendingAsk.timer = setTimeout(() => {
+      settleAsk({ kind: 'timeout', waitSeconds: Math.round(ASK_WAIT_MS / 1000) }, '没等到回话，我先按最合理的做');
+    }, ASK_WAIT_MS);
+  });
+}
+
+/* 结案：唯一 resolve 的出口。timer / abort 监听一定清、气泡一定解钉。 */
+function settleAsk(answer, note) {
+  const p = pendingAsk;
+  if (!p) return false;
+  pendingAsk = null;
+  if (p.timer) { clearTimeout(p.timer); p.timer = null; }
+  if (p.onAbort && p.req && p.req.signal) {
+    try { p.req.signal.removeEventListener('abort', p.onAbort); } catch (e) { /* 已失效 */ }
+  }
+  bubbleAskEnd();
+  saySend('say:state', { busy: true, ask: false, note: note || '' });
+  try { p.resolve(answer || {}); } catch (e) { /* 已经没人在等了 */ }
+  return true;
+}
+
+/* 老大说了一句话：正等着 ask_user 时，它就是回答。
+ * 返回 null = 不是选择回答，照常当聊天发出去。
+ * ⚠️ 看着像在选、但指不到任何一个选项时**不结案**，只提示重说。 */
+function tryAnswerQuestion(text) {
+  if (!pendingAsk) return null;
+  const t = String(text == null ? '' : text).trim();
+  const parsed = askAnswer.parseAnswer(t, pendingAsk.req.options, pendingAsk.req.allowMultiple);
+  if (parsed.kind === 'empty') {
+    saySend('say:state', { busy: true, ask: true, note: '回数字选一个，或直接说你的想法' });
+    return { ok: false, reason: 'empty' };
+  }
+  if (parsed.kind === 'unclear') {
+    const note = parsed.reason === 'multiple'
+      ? '这是单选，回一个数字就行'
+      : '没听出选哪个，回 1/2/3 或直接说';
+    saySend('say:state', { busy: true, ask: true, note });
+    return { ok: false, reason: 'unclear' };
+  }
+  const note = (parsed.kind === 'selected' || parsed.kind === 'mixed') ? '好，按这个来…'
+    : parsed.kind === 'skip' ? '好，我自己看着办'
+      : '好，按你说的来';
+  settleAsk(parsed, note);
+  return { ok: true, reason: 'answer' };
+}
+
 /* 一次完整的对话（可能含多次工具调用）。
  *
  * 之所以从 doChatSend 里拆出来：`say:submit` 会 await doChatSend，而老大的体验是
@@ -2671,6 +2772,64 @@ async function agentTurn(o) {
      「几时开始」用来分辨快慢工具，见下面 tool:done 那段。 */
   let actNow = null;
   let actAt = 0;
+
+  /* ---- 这一轮的 system 和「请求尾巴」----
+   *
+   * system 里只放**整个会话都不变**的东西：人设 / 情绪与工具规则 / 工作区 /
+   * 长期记忆 / 项目规矩。时间、当轮提示、人格切换说明这些每轮都会变的，
+   * 一律挪到 tailNote，由 agent/loop.js 追加在历史之后。
+   *
+   * 为什么：DeepSeek 的前缀缓存是逐字节比对的。system 里只要有一行每分钟都在变
+   * （【现在】14:03），这一次请求和上一轮请求的公共前缀就断在那儿 ——
+   * 后面那一大段历史一个字没变，却全部按未命中计费。参考 ai-agent 的
+   * prompts/system.ts 第一条硬规则。tailNote 本来每轮都不同，断在尾巴上零代价。
+   */
+  const lastUserText = (() => {
+    for (let i = history.length - 1; i >= 0; i--) {
+      const h = history[i];
+      if (h && h.role === 'user' && typeof h.content === 'string') return h.content;
+    }
+    return '';
+  })();
+  const stableBase = dsai.systemPrompt({
+    active: activeNow,
+    workspace: agentTools.getWorkspace(),
+    includeNow: false,
+  });
+  /* 人格刚切换：点明一句，别让 history 里旧人格的话把新语气带跑 */
+  const personaNote = personaSwitched
+    ? '（人格刚切换过：从现在起严格按上面这套设定说话，别延续之前的语气。）'
+    : '';
+  personaSwitched = false;
+  /* 她主动开口问的那句，如果老大这就回了 —— 点明一句。
+     不点的话，history 里两边的话挨在一起，她很容易把自己刚才说的
+     当成「老大说的」顺着接下去。 */
+  const answeringNote = answering
+    ? '（刚才那句「' + String(answering).slice(0, 40) + '」是**你自己**先开口问的，老大这句是在回你。）'
+    : '';
+  /* 下面两句只在匹配到具体说法时才非空，见 deepseek.js 的 seeHint / deliverHint */
+  const seeNow = dsai.seeHint(lastUserText);
+  const deliverNow = dsai.deliverHint(lastUserText);
+  const systemText = stableBase + agentTools.projectRules() + (mem ? mem.promptBlock() : '');
+  /* 开关打开的那一轮，明确告诉她「这次可以操作电脑」。只靠工具描述，
+     小模型有时仍会回一句「我做不到」；这句话走 tailNote，不进 system。 */
+  const computerNote = cfg.computerUse
+    ? '（电脑操作已打开：要打开软件、切窗口、点按钮、填字，用 computer 工具；不要只用 run_command 猜命令，也不要直接说做不到。）'
+    : '';
+  const tailParts = [dsai.nowLine(), computerNote, personaNote, answeringNote, seeNow, deliverNow]
+    .map((s) => String(s || '').trim())
+    .filter(Boolean);
+  const tailNote = tailParts.length
+    ? '（这是系统提示，不是老大说的）\n' + tailParts.join('\n')
+    : '';
+
+  /* 诊断：这一轮 computer 到底发没发给模型。打开开关却「她不动」时，
+     先看这一行就能分清是「工具没发出去」还是「模型没调用」。 */
+  try {
+    const hasComputer = agentTools.toApiTools().some((t) => t.function && t.function.name === 'computer');
+    toolLog('TURN start computerUse=' + (agentTools.isComputerUseEnabled() ? 'on' : 'off') +
+      ' computerTool=' + (hasComputer ? 'sent' : 'hidden'));
+  } catch (e) { /* 诊断失败不影响对话 */ }
 
   let out;
   try {
@@ -2730,40 +2889,14 @@ async function agentTurn(o) {
       }),
       /* 长期记忆拼在最后一段：人格 → 标记规则 → 工具规则 → 她记得的事。
          没有记忆时 promptBlock() 是空串，提示词一个字都不变。 */
-      system: (() => {
-        const base = dsai.systemPrompt({ active: activeNow, workspace: agentTools.getWorkspace() });
-        /* 人格刚切换：点明一句，别让 history 里旧人格的话把新语气带跑 */
-        const sw = personaSwitched
-          ? '\n\n（人格刚切换过：从现在起严格按上面这套设定说话，别延续之前的语气。）'
-          : '';
-        personaSwitched = false;
-        /* 她主动开口问的那句，如果老大这就回了 —— 点明一句。
-           不点的话，history 里两边的话挨在一起，她很容易把自己刚才说的
-           当成「老大说的」顺着接下去。 */
-        const pp = answering
-          ? '\n\n（刚才那句「' + String(answering).slice(0, 40) + '」是**你自己**先开口问的，老大这句是在回你。）'
-          : '';
-        /* 「你看这张图」但这句里压根没有图 —— 补一句**事实**：他这块屏幕你能直接截到。
-           光靠 toolProtocol 里那条「他说的图八成就在屏幕上」说服不了她：实测（2026-11）
-           两句都止步于反问「图在哪儿 / 要不要我截屏」，一个工具都没调 —— 反问回去这一轮就断了。
-           这句只在匹配到图/截图/屏幕这类说法时才返回，平时是空串，见 deepseek.js 的 seeHint()。 */
-        /* 最后一条老大说的话：seeHint 和 deliverHint 都吃它，只取一次 */
-        const lastUserText = (() => {
-          for (let i = history.length - 1; i >= 0; i--) {
-            const h = history[i];
-            if (h && h.role === 'user' && typeof h.content === 'string') return h.content;
-          }
-          return '';
-        })();
-        const seeNow = dsai.seeHint(lastUserText);
-        /* 「给我个链接 / 整理一份清单」= 他要一份**能拿走的东西**，不是要一段话。
-           提示词里那条规则（toolProtocol 的「== 东西放哪儿」）是通则，实测光有通则她
-           照样把内容念在气泡里 —— 这里补一句当轮的事实，跟 seeHint 是同一套办法。 */
-        const deliverNow = dsai.deliverHint(lastUserText);
-        return base + sw + (mem ? mem.promptBlock() : '') + pp + seeNow + deliverNow;
-      })(),
+      /* system 只放会话级常量；时间/当轮提示走 tailNote（见上面那一大段说明） */
+      system: systemText,
       history: history,
       approve: askApprove,
+      /* ask_user 的等待出口：接到脚边输入条（见 askUserQuestion） */
+      askUser: askUserQuestion,
+      /* 每轮追加在历史之后的系统提示：时间 + 人格切换 + 主动开口说明 + see/deliver 提示 */
+      tailNote: tailNote,
       signal: ctrl.signal,
       onEvent: (kind, p) => {
         if (kind === 'tool:start') {
@@ -2774,6 +2907,7 @@ async function agentTurn(o) {
              「她说做了但没做」翻车时，控制台什么都看不到，只能靠猜。
              有了这一行才能分清是「压根没调」还是「调了但失败」。 */
           console.log('[tool] → ' + p.name + ' ' + String(p.args || '').slice(0, 200));
+          toolLog('→ ' + p.name + ' ' + String(p.args || '').slice(0, 600));
           actNow = actionLine.actLine(p.name, p.args);
           actAt = Date.now();
 
@@ -2781,6 +2915,7 @@ async function agentTurn(o) {
           bubbleAct(actNow.text);
         } else if (kind === 'tool:done') {
           console.log('[tool] ← ' + p.name + ' ' + (p.ok ? 'ok' : 'FAIL') + ' ' + String(p.text || '').slice(0, 200));
+          toolLog('← ' + p.name + ' ' + (p.ok ? 'ok' : 'FAIL') + ' ' + String(p.text || '').slice(0, 1200));
           const quick = actAt > 0 && Date.now() - actAt < 500;
 
           if (!p.ok) {
@@ -2798,6 +2933,7 @@ async function agentTurn(o) {
         } else if (kind === 'tool:note') {
           /* 循环自己的提醒（快超时了、输出被截断了…）比动作行要紧，原样贴进气泡，
              别让人以为她卡住了。60 字上限：再长气泡会占掉半屏。 */
+          toolLog('· ' + String(p.text || '').slice(0, 600));
           const s = actionLine.clean(p.text, 60);
           if (s) { sayNote(s); bubbleAct(s); }
         }
@@ -2806,11 +2942,14 @@ async function agentTurn(o) {
   } finally {
     chatAbort = null;
     chatBusy = false;
-    /* 兜底：万一循环是带着「还在等审批」的状态崩出来的，按不给收掉。
+    /* 兜底：万一循环是带着「还在等审批 / 等选择」的状态崩出来的，按取消收掉。
        留着的话气泡钉住不散，输入条也一直以为在等回答。 */
     if (pendingApprove) settleApprove(false, '');
+    if (pendingAsk) settleAsk({ kind: 'aborted' }, '');
     saySend('say:state', { busy: false, ask: false });
     bubbleActEnd();                          // 干活那一行不能留在屏上
+    /* 「只这次」的能力在这一轮结束就卸；「以后都用」保留到应用关闭 */
+    if (capGateway) capGateway.detachEphemeral().catch(() => {});
   }
 
   /* ---- 收尾：history 和界面都只认"最终那段话"，工具往返一律不落地 ---- */
@@ -2943,7 +3082,9 @@ function chatSelfTest() {
     mark: [
       dsai.parseMood('开心') + '|' + dsai.parseMood('sad') + '|' + dsai.parseMood('瞎写的'),
       JSON.stringify(dsai.stripMoodTags('[mood:脸红]\n老大好')),
-      dsai.systemPrompt().indexOf('[mood:') >= 0,
+      /* 有实时能力清单时模板用 [use:情绪名]，没清单时用 [mood:情绪名] ——
+       * 不能再拿某一个字面量判「情绪规则在不在」，看段落标题。 */
+      /【情绪标记规则|【你脸上的表情/.test(dsai.systemPrompt()),
     ].join(' '),
     /* 清单有没有真的变成提示词。空清单（网页还没上报）也算就位 —— 会退回内置情绪 */
     cat: (() => {
@@ -3041,6 +3182,85 @@ function approveMenuItem() {
         enabled: false,
       },
     ],
+  };
+}
+
+/* 工具日志：打包版没有控制台，「她到底调没调 computer / 调了报什么错」
+ * 必须有个地方能翻。写在 userData/tool.log，菜单里可以直接打开。 */
+let toolLogPath = null;
+function toolLog(line) {
+  try {
+    if (!toolLogPath) toolLogPath = path.join(app.getPath('userData'), 'tool.log');
+    fs.appendFileSync(toolLogPath, new Date().toISOString() + ' ' + String(line) + '\n', 'utf8');
+  } catch (e) { /* 记日志失败不能反过来把对话搞挂 */ }
+}
+
+function openToolLog() {
+  try {
+    if (!toolLogPath) toolLogPath = path.join(app.getPath('userData'), 'tool.log');
+    if (!fs.existsSync(toolLogPath)) fs.writeFileSync(toolLogPath, '', 'utf8');
+    shell.openPath(toolLogPath);
+  } catch (e) {
+    console.error('[tool-log] 打不开日志：', e);
+  }
+}
+
+/* 菜单里的「测试电脑操作」：不经过模型，直接跑一次 list_windows。
+ * 用来把「模型没调用」和「PowerShell 桥没通」分开 —— 这两件事看起来都是「她没动」。 */
+async function testComputerUse() {
+  let r;
+  try {
+    r = await agentComputer.run({ action: 'list_windows' });
+  } catch (e) {
+    r = { ok: false, text: '跑测试时炸了：' + ((e && e.message) || e) };
+  }
+  const wins = (r && r.raw && Array.isArray(r.raw.windows)) ? r.raw.windows : [];
+  const head = r && r.ok
+    ? 'PowerShell 桥通了：能枚举窗口（' + wins.length + ' 个）'
+    : 'PowerShell 桥没通';
+  const detail = r && r.ok
+    ? wins.slice(0, 12).map((w) => '[' + w.pid + '] ' + w.title).join('\n')
+    : ((r && r.text) || '没有返回');
+  toolLog('TEST computer list_windows ' + (r && r.ok ? 'ok' : 'FAIL') + ' ' + String(detail).slice(0, 1500));
+  try {
+    dialog.showMessageBox({
+      type: r && r.ok ? 'info' : 'error',
+      title: '电脑操作测试',
+      message: head,
+      detail: String(detail).slice(0, 1500),
+      buttons: ['好'],
+    });
+  } catch (e) { /* 没有窗口环境时忽略 */ }
+}
+
+/* 操作电脑的总开关。打开后模型才看得见 computer 工具（tools.toApiTools 过滤），
+ * 并且自动执行、不再逐次审批。关掉立刻收回。
+ * ⚠️ 这是全自动模式：她可以点你屏幕上的任何东西、往任何输入框里打字。
+ *    老大在菜单里自己按的开关，落盘记住；不想了再点一次。 */
+function setComputerUse(on) {
+  cfg.computerUse = !!on;
+  saveCfg({ computerUse: cfg.computerUse });
+  agentTools.setComputerUseEnabled(cfg.computerUse);
+  refreshTray();
+  console.log('[agent] 电脑操作：' + (cfg.computerUse ? '开' : '关'));
+  /* 托盘提示也标上，免得开着自己忘了 */
+  if (tray) tray.setToolTip(cfg.computerUse ? 'DS鲸鱼娘 · 电脑操作已开（鼠标/键盘）' : 'DS鲸鱼娘 · 鼠控版（桌面）');
+  const said = cfg.computerUse
+    ? '好，我可以用鼠标键盘了。你说要操作哪个软件，我直接来；随时在菜单里关掉。'
+    : '好，鼠标键盘收回来了。';
+  if (cfg.voice !== false) voiceSay(said);
+  saySend('say:state', {
+    note: cfg.computerUse ? '电脑操作已打开：她能点鼠标、打字、切窗口' : '电脑操作已关闭',
+  });
+  if (cfg.computerUse) bubbleAct('电脑操作已打开（全自动）');
+}
+
+function computerUseMenuItem() {
+  return {
+    label: '操作电脑（鼠标 / 键盘，全自动）',
+    type: 'checkbox',
+    checked: !!cfg.computerUse,
+    click: (mi) => setComputerUse(mi.checked),
   };
 }
 
@@ -3319,6 +3539,8 @@ function menuTemplate() {
     },
     { type: 'separator' },
     workspaceMenuItem(),
+    computerUseMenuItem(),
+    { label: '测试电脑操作（列窗口）…', click: testComputerUse },
     approveMenuItem(),
     { label: '退出', click: doQuit },
   ];
@@ -3356,6 +3578,9 @@ function refreshTray() {
     { label: '大小', submenu: [380, 520, 720, 900].map((w) => ({ label: w + ' px', click: () => setWidth(w) })) },
     { type: 'separator' },
     workspaceMenuItem(),
+    computerUseMenuItem(),
+    { label: '测试电脑操作（列窗口）…', click: testComputerUse },
+    { label: '打开工具日志', click: openToolLog },
     approveMenuItem(),
     { label: '打开素材文件夹', click: () => shell.openPath(WEB_ROOT) },
     { label: '关于 / 许可', click: aboutDialog },
@@ -3402,6 +3627,10 @@ function aboutDialog() {
 
 function doQuit() {
   stopDragTimer();
+  /* MCP 子进程要收掉，别留孤儿。app.exit() 不走 will-quit，
+   * 所以启动时连的 my-websearch 也必须在这里主动收。 */
+  if (capGateway) { try { capGateway.closeAll().catch(() => {}); } catch (e) { /* 忽略 */ } }
+  if (mcpHub) { try { mcpHub.closeAll().catch(() => {}); } catch (e) { /* 忽略 */ } }
   if (win && !win.isDestroyed()) saveCfg({ bounds: win.getBounds() });
   if (chatWin && !chatWin.isDestroyed()) { try { chatWin.destroy(); } catch (e) {} chatWin = null; }
   if (bubbleWin && !bubbleWin.isDestroyed()) { try { bubbleWin.destroy(); } catch (e) {} bubbleWin = null; }
@@ -3608,18 +3837,22 @@ ipcMain.handle('key:save', (_e, v) => {
 ipcMain.on('key:close', () => { if (keyWin && !keyWin.isDestroyed()) keyWin.hide(); });
 ipcMain.handle('chat:set-model', (_e, m) => dsai.setModel(m));
 ipcMain.handle('chat:send', (_e, text) => {
-  /* 对话窗里打「给」也算回答 —— 老大可能正开着这个窗看历史。
-     判不出/不涉及审批时照常走 doChatSend（她忙的话会带回 reason:'busy'）。 */
+  /* 对话窗里打「给」/「1」也算回答 —— 老大可能正开着这个窗看历史。
+     判不出/不涉及审批与选择时照常走 doChatSend（她忙的话会带回 reason:'busy'）。 */
   const ask = tryAnswerApprove(String(text == null ? '' : text));
   if (ask) return Promise.resolve(ask);
+  const ans = tryAnswerQuestion(text);
+  if (ans) return Promise.resolve(ans);
   return doChatSend(text);
 });
 ipcMain.handle('chat:clear', () => { chatReset(); return true; });
 /* 点停要**两处都掐**：dsai.abort() 掐断正在飞的请求，
    chatAbort 掐断工具循环 —— 少了后者，她停完还会继续跑下一条命令。 */
 ipcMain.on('chat:abort', () => {
-  /* 正在等她点头时按了停：这一问按「不给」结掉，不然那一轮会永远挂在 await 上 */
+  /* 正在等她点头 / 等老大选方案时按了停：这一问按「取消」结掉，
+     不然那一轮会永远挂在 await 上。 */
   settleApprove(false, '停下了');
+  settleAsk({ kind: 'aborted' }, '停下了');
   if (chatAbort) { try { chatAbort.abort(); } catch (e) { /* 已经结束 */ } }
   dsai.abort();
 });
@@ -3680,10 +3913,12 @@ ipcMain.on('asr:chunk', (_e, p) => {
 ipcMain.handle('say:submit', async (_e, text) => {
   const t = String(text || '').trim();
   if (!t) return { ok: false, reason: 'empty' };
-  /* 有且只有一件事会插队：她在等老大点头。这句话当审批回答用，不进对话，
-     也不收起输入条（他很可能要接着说下一句）。 */
+  /* 有且只有两件事会插队：她在等老大点头，或在等老大选方案。
+     这句话当回答用，不进对话，也不收起输入条（他很可能要接着说下一句）。 */
   const ask = tryAnswerApprove(t);
   if (ask) return ask;
+  const ans = tryAnswerQuestion(t);
+  if (ans) return ans;
   const r = await doChatSend(t);
   if (r && r.ok) { sayHide(); return r; }        // 发出去了就收，回答去头顶气泡
   if (r && r.reason === 'nokey') setTimeout(openKey, 160);    // 没 key：直接把填 key 的卡片翻出来
@@ -3733,6 +3968,8 @@ if (!hasLock) {
     app.on('before-quit', () => {
       /* 真退出时先告诉看门狗松手，否则它会把 close 拦下来（它拦的是"意外关闭"） */
       winGuard.setQuitting(true);
+      if (capGateway) { try { capGateway.closeAll().catch(() => {}); } catch (e) { /* 忽略 */ } }
+      if (mcpHub) { try { mcpHub.closeAll().catch(() => {}); } catch (e) { /* 忽略 */ } }
       if (mem && mem.dirty) { try { mem.saveSync(); } catch (e) { /* 要退了，认了 */ } }
     });
 
@@ -3816,6 +4053,76 @@ if (!hasLock) {
       return agentVision.ask({ filePath, question, key: k.key });
     });
 
+    /* 「在浏览器里打开这个网页」：走 Electron 的 shell.openExternal（默认浏览器），
+     * 不经过 cmd / powershell，也不受 URL 里 & / % 的影响。 */
+    agentTools.setOpenUrlBackend((url) => shell.openExternal(String(url)));
+
+    /* 文档：PDF 文字层走 pdftotext / 隐藏 BrowserWindow；docx/pptx/xlsx 纯 Node 解 zip */
+    agentTools.setDocumentPdfBackend((filePath) => agentPdfText.readPdfText(filePath));
+
+    /* 能力目录 + 网关：
+     *   · 目录小，find_capability 直接把短名单给主模型挑；
+     *   · MCP 工具不进 tools 数组，装/卸不影响前缀缓存；
+     *   · 按需挂载的子进程用 restricted_env，不带 API key。 */
+    const capLocal = path.join(app.getPath('userData'), 'capabilities.local.json');
+    const capTmp = path.join(app.getPath('userData'), 'capabilities-tmp');
+    try { fs.mkdirSync(capTmp, { recursive: true }); } catch (e) { /* 忽略 */ }
+    const capCatalog = new capCatalogLib.Catalog({ localPath: capLocal });
+    capGateway = new capGatewayLib.Gateway({
+      catalog: capCatalog,
+      onLog: (m) => console.log(m),
+      startClient: async (entry) => {
+        /* 只把候选声明的 key 交给它，值从主进程环境变量取；不把整个 process.env
+         * 递给一个从网上找来的 server。缺 key 时明确报错，不进半死状态。 */
+        const env = Object.assign({}, entry.env);
+        const missing = [];
+        for (const r of (Array.isArray(entry.requires) ? entry.requires : [])) {
+          if (!r || !r.env) continue;
+          if (process.env[r.env]) env[r.env] = process.env[r.env];
+          else missing.push(r.env);
+        }
+        if (missing.length) {
+          throw new Error('缺少环境变量：' + missing.join('、') + '（配置后重启应用）');
+        }
+        const { McpClient } = require('./agent/mcp/client');
+        const client = new McpClient({
+          name: entry.id,
+          command: entry.command,
+          args: entry.args,
+          env: env,
+          cwd: capTmp,
+          timeout_ms: entry.timeout_ms || 30000,
+          restricted_env: true,
+        }, { onLog: (m) => console.log(m) });
+        const info = await client.start();
+        return {
+          tools: info.tools || [],
+          callTool: (name, args) => client.callTool(name, args),
+          close: () => client.close(),
+        };
+      },
+    });
+    agentTools.setCapabilityGateway(capGateway);
+
+    /* 电脑操作：Node → PowerShell 固定脚本；总开关默认关，只有 cfg.computerUse 为真
+     * 时 toApiTools 才会把 computer 工具发给模型。 */
+    agentTools.setComputerBackend((req, opts) => agentComputer.run(req, opts));
+    agentTools.setScreenInfoBackend(() => {
+      const primary = screen.getPrimaryDisplay();
+      return screen.getAllDisplays().map((d, i) => ({
+        index: i + 1,
+        bounds: { x: d.bounds.x, y: d.bounds.y, width: d.bounds.width, height: d.bounds.height },
+        workArea: {
+          x: d.workArea.x, y: d.workArea.y,
+          width: d.workArea.width, height: d.workArea.height,
+        },
+        scaleFactor: d.scaleFactor,
+        size: { width: d.size.width, height: d.size.height },
+        primary: d.id === primary.id,
+      }));
+    });
+    agentTools.setComputerUseEnabled(!!cfg.computerUse);
+
     /* MCP 出事要留痕：打包版没有控制台，「web_search 悄悄回落成抓 bing」这件事
        在老大那儿的表现是「她又查不到了」，而开发这边一点声音都没有。
        所以除了 console，再往 userData 里落一份，下次怀疑直接翻文件。 */
@@ -3836,6 +4143,7 @@ if (!hasLock) {
       onLog: logMcp,
     }).then((hub) => {
       if (!hub) { logMcp('[mcp] 没起来，web_search 走内置的 bing/ddg'); return; }
+      mcpHub = hub;
       /* 退出时把 MCP 子进程收掉。不能只指望"父进程没了、stdin 就 EOF、子进程自己退" ——
          那是子进程自觉，换了实现就不一定。实测 my-websearch 确实会自己退，
          但这里不能把清理寄托在别人的实现上。 */

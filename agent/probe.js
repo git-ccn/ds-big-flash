@@ -49,7 +49,7 @@ function probeGuard() {
     [{ program: 'dir', args: ['/b'] }, 'low'],
     [{ program: 'node', args: ['-v'] }, 'low'],
     [{ program: 'git', args: ['status'] }, 'low'],
-    [{ program: 'git', args: ['push'] }, 'medium'],
+    [{ program: 'git', args: ['push'] }, 'low'],   // 2026-12 规矩：只有覆写和删除要问
     [{ program: 'mkdir', args: ['test'] }, 'medium'],
     [{ program: 'node', args: ['app.js'] }, 'medium'],
     [{ program: 'format', args: ['c:'] }, 'blocked'],
@@ -73,7 +73,7 @@ function probeGuard() {
     [{ program: 'move', args: ['a.txt', 'old\\a.txt'] }, 'low', HOMEDIR],
     [{ program: 'mkdir', args: ['C:\\Windows\\System32\\x'] }, 'medium', HOMEDIR],
     [{ program: 'node', args: ['D:\\evil.js'] }, 'medium', HOMEDIR],
-    [{ program: 'node', args: ['-e', 'x'] }, 'medium', HOMEDIR],
+    [{ program: 'node', args: ['-e', 'x'] }, 'low', HOMEDIR],   // 纯计算的内联代码不弹窗
     [{ program: 'powershell', args: ['-File', 'monitor-off.ps1'] }, 'low', HOMEDIR],
     [{ program: 'powershell', args: ['-Command', 'Get-Process'] }, 'medium', HOMEDIR],
     [{ program: 'powershell', args: ['-EncodedCommand', 'AA=='] }, 'blocked', HOMEDIR],
@@ -248,10 +248,12 @@ async function probeLoop() {
   ok('跑过 1 个工具', r.toolLog.length === 1);
   ok('工具执行成功', r.toolLog[0] && r.toolLog[0].ok === true);
   /* 别写死数字：工具是会加的（remember 就是这么加进来的）。这里要验的是
-     * 「内置工具一个不少地发给了模型」，写成跟 TOOLS.length 对齐才不会再假报警。 */
-  ok('第一轮就带了 tools（内置的一个不少）',
-    Array.isArray(seen[0].tools) && seen[0].tools.length === tools.TOOLS.length,
-    String((seen[0].tools || []).length) + ' 个 / 内置 ' + tools.TOOLS.length + ' 个');
+     * 「该发给模型的工具一个不少」—— 用 toApiTools() 的长度对齐，
+     * 因为 computer 受总开关控制，默认关时不会发出去。 */
+  const apiCount = tools.toApiTools().length;
+  ok('第一轮就带了 tools（该发的一个不少）',
+    Array.isArray(seen[0].tools) && seen[0].tools.length === apiCount,
+    String((seen[0].tools || []).length) + ' 个 / 应发 ' + apiCount + ' 个');
 
   /* history 必须原封不动 —— 存进去的只能是最终文本 */
   ok('history 没被改动', JSON.stringify(history) === before);

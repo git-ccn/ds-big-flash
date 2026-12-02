@@ -60,7 +60,14 @@ function tmpDir() {
   ok('工具名不跟内置的其他工具撞', () => {
     const names = tools.TOOLS.map((x) => x.name);
     assert.strictEqual(new Set(names).size, names.length, '有重名工具：' + names.join(','));
-    assert.strictEqual(names[names.length - 1], 'remember', 'remember 该挂在末尾（前面工具的提示缓存才不失效）');
+    /* 新工具一律**追加在末尾**（ask_user、open_url、computer、copy_file、read_document、
+     * 五个能力网关工具依次接在 remember 后面）。插在中间会让后面所有工具的 schema
+     * 整体后移，前缀缓存整段作废 —— 这条断言守的是"末尾是追加区"。 */
+    assert.deepStrictEqual(names.slice(-11),
+      ['remember', 'ask_user', 'open_url', 'computer', 'copy_file', 'read_document',
+        'find_capability', 'describe_capability', 'capability_call', 'propose_capability',
+        'install_capability'],
+      '新工具该追加在末尾：' + names.join(','));
   });
 
   console.log('\n[remember 工具] 接上真的记忆体之后');

@@ -556,27 +556,142 @@ npm run peek-doctor
 ### 3.7 她能在你电脑上动手（工具系统）
 
 从这一版起，她不只会说，还能**真的做事**：联网查、打开网页、在你电脑上跑命令、
-读写工作夹里的文本文件。代码在 `agent/`，**零新依赖**（只用 Node 自带的
-`https` / `child_process` / `fs`），不起服务、不建数据库。
+读写任意路径的文本文件、找文件、搜代码、精确改文件。代码在 `agent/`，**零新依赖**
+（只用 Node 自带的 `https` / `child_process` / `fs`），不起服务、不建数据库。
 
 | 工具 | 干什么 | 什么时候问过你 |
 | --- | --- | --- |
 | `web_search` | 联网搜索（默认走 bing 中国，不通就退 duckduckgo） | 只读，不问 |
 | `web_fetch` | 打开一个网址读正文（去标签、解实体、限 8000 字） | 只读，不问 |
-| `run_command` | 跑一条命令（`dir` / `git` / `node` / `tasklist` …） | **看下面那张表** |
-| `read_file` | 读工作夹里的文本文件 | 只读，不问 |
+| `open_url` | 在**默认浏览器里打开**一个网址（只接受 http/https，走 Electron `shell.openExternal`） | 不弹审批 |
+| `run_command` | 跑一条命令（`dir` / `git` / `node` / `tasklist` …）；可用 `cwd` 指定目录，慢活最长 300 秒 | **看下面那张表** |
+| `read_file` | 读任意路径的文本文件；大文件用 `offset` / `limit` 分段读，带行号 | 只读，不问 |
+| `list_dir` | 看一个目录里有什么（名字 + 大小，不读内容） | 只读，不问 |
+| `find_files` | 按名字 / 通配符找文件（`**/*.js`、`src/*.ts`）；`newest:true` 按修改时间倒序，找刚下载/生成的文件 | 只读，不问 |
+| `search_files` | 按**正则**搜文件内容，返回「文件:行号: 那一行」，可限定 `glob`、带上下文 | 只读，不问 |
 | `write_file` | 写 / 覆盖 / **追加**（`append:true`）文本文件 | **覆盖已存在的文件要问**；新建和追加不问 |
+| `edit_file` | 把文件里的一小段原文**精确**换成另一段（自动兼容 CRLF） | 不问（比整份覆盖安全；覆盖仍要问） |
 | `screenshot` | 截一张屏幕（带 `question` 就截完直接认） | 只读，不问 |
 | `look_at_image` | 看一张本地图片（png / jpg / jpeg / gif / webp） | 只读，不问（**图会发到 DeepSeek**） |
+| `remember` | 写进长期记忆（跨重启保留，最多 12 条） | 只读，不问 |
+| `ask_user` | 动手前列 2~6 个方案让老大选（输入条回数字即可），选完她继续同一次运行 | 不弹审批；问完等回话 |
+| `computer` | 操作电脑：列/切窗口、启动软件、看控件树、按名字点控件、填字、鼠标键盘（默认关，右键开关） | 开关打开后**全自动** |
+| `copy_file` | 把图 / 文件复制到工作文件夹「她给的」，同名自动加 `-2` | 只写工作区，不问 |
+| `read_document` | 读 PDF（文字版）/ docx / pptx / xlsx；扫描版会明确说「抽不出文字」 | 只读，不问 |
+| `find_capability` | 查能力目录（内置 + 已批准 MCP）；本地没覆盖时**联网找 2~4 个候选**（标「未验证」，带来源/包名/key 名） | 只读，会上网搜 |
+| `install_capability` | 安装 `find_capability` 返回的候选 / 已批准但没挂载的 MCP | **必须你确认：只这次 / 以后都用 / 不装** |
+| `describe_capability` | 按需挂载一个 MCP，返回工具名 + 参数 schema | 会启动外部进程（网关内部） |
+| `capability_call` | 调用 MCP 能力里的具体工具 | 由能力本身决定 |
+| `propose_capability` | 手写提议一个**固定版本**的 MCP（一般用不到） | **必须你确认：只这次 / 以后都用 / 不装** |
+
+#### 她怎么读 PDF / Office（不用装 Office）
+
+- **文字版 PDF**：优先用本机的 `pdftotext`（Git for Windows 自带，也会找 poppler）；没有就试 Chromium 阅读器。两条都拿不到，会明确说「抽不出文字」，并给下一步。
+- **docx / pptx / xlsx**：Node 直接解 zip + XML，不需要装 Office。
+- **扫描版 PDF**：这一版**没有内置 pdfjs**，所以抽不出文字。她会提示你用 `find_capability` 找 OCR 能力，或者截图后用 `look_at_image`。
+- **图片**：`look_at_image`；**老式 .doc/.xls/.ppt**：解不了，会建议另存为新格式或找转换能力。
+
+#### 能力不够时：目录 + 在线发现 + 按需 MCP
+
+- `find_capability` 先查本地目录（内置 + 你批准过的 MCP），短名单**由主模型自己挑**。
+- 本地没覆盖时，它会**联网找 2~4 个 MCP 候选**：
+  - 先查 GitHub 仓库（按中文需求映射成英文关键词），从 raw README 里抠 `npx` / `uvx` 安装命令，包括 Claude Desktop 那种 `"command": "uvx"` + `"args": [...]` 的 JSON 配置；
+  - 不够再用 Bing / DuckDuckGo 搜索 + 抓网页兜底；
+  - 版本从 npm registry / PyPI 解析成精确版本（只查元数据，不下载）；
+  - 抠出它需要的环境变量**名字**（只存名字，不存值），带来源 URL；
+  - 全部标 `verified:false`，**不会自动安装**。不猜包名：抠不到「固定版本 + npx/uvx」就明说需要人工确认。
+- 你选完 → `install_capability(id)`。它会：
+  - 1 只这次：这一轮挂载，结束自动卸，**不写文件**；
+  - 2 以后都用：**程序**写进 `%APPDATA%\ds-whale-desktop\capabilities.local.json`，重启后仍在目录里；
+  - 3 不装：不启动、不写文件。
+- 需要 API key 的候选：先检查主进程环境变量。缺了就告诉你变量名和获取地址，**不会**把主进程里的其它 key 传给子进程；配置后重启再装。key 的值从不进模型上下文。
+- 兜底：`propose_capability` 手写提议（也必须固定版本，不能 `latest`，command 只能是 `npx` / `uvx`，args 里必须出现 `包名@版本`）。
+- `describe_capability` 按需挂载 MCP，返回工具和参数 schema；`capability_call` 调用。
+- **MCP 工具不进 `tools` 数组**：装/卸只动网关后端，system + tools 前缀缓存不失效；目录和 schema 只出现在对话尾巴。
+- 按需 MCP 子进程用 `restricted_env`（只继承 PATH 等必需项 + 候选自己声明的 key）、cwd 在 `userData\capabilities-tmp`，超时/退出会回收；模型不能自己 `npx`。
+- ⚠️ **按需 MCP 走 `npx` / `uvx`，用的是系统 PATH 里的 node**。如果 node 低于 20（`my-websearch` 要 22），server 会起不来（常见报错是 `ReadableStream is not defined`）。先把 PATH 里的 node 切到 22。文字版 PDF 用的 `pdftotext` 不受这个影响。
+
+#### 这些进程什么时候关
+
+- **启动时配置的 MCP（默认 `my-websearch`）**：应用启动时起，常驻到退出；每次搜索复用同一个进程，不会每次新起。它连同 `npx` 包装层大约占 100~150MB。
+- **`find_capability` / `install_capability` 装的 MCP**：选「只这次」→ 这一轮结束就关；选「以后都用」→ 常驻到应用退出。
+- **退出时统一收整棵进程树**：用 `taskkill /T /F`，不是只杀最外层 `cmd`，不会留下 `npx → node` 的孤儿。
+- **`run_command` / 电脑操作**：每条命令、每个动作一个短进程，超时或取消会杀进程树，正常结束自己退出。
+- 如果不想让搜索 MCP 常驻，把 [agent/mcp.config.json](agent/mcp.config.json) 里的 `enabled` 改成 `false`：`web_search` 会回落到内置的 Bing/DDG 抓取，不常驻任何子进程。
+
+#### 她能操作你的电脑（可选，默认关）
+
+右键她 → **操作电脑（鼠标 / 键盘，全自动）**。打开后，模型才看得见 `computer` 工具，并且**自动执行、不再逐次确认**。她能：
+
+- 列窗口、切窗口、从开始菜单 / PATH 启动软件；
+- 看窗口里的控件（Windows UI Automation），按名字点按钮、给输入框填值；
+- 用剪贴板输入中文（不会因为输入法/编码变成乱码），按快捷键（`ctrl+l`、`alt+tab`、`enter`…）；
+- UIA 覆盖不到时，用鼠标坐标点击 / 拖动 / 滚动（先 `screenshot` 看一眼，再点）；
+- 用 `find_files` 的 `newest:true` 找刚下载 / 刚生成的文件，再用 `copy_file` 复制进工作文件夹的「她给的」。
+
+所以「用豆包生图」只是其中一个例子：打开豆包 → 聚焦输入框 → 粘贴提示词 → 回车 → 等出图 → 点下载 → `find_files newest:true` 找到新文件 → `copy_file` 到工作区。换成任何软件或网页，都是同一套动作。
+
+- 默认关；开关落盘（`config.json` 的 `computerUse`），托盘提示会变成「电脑操作已开」。
+- ⚠️ 打开后是**全自动**：她能点你屏幕上的任何东西、往任何输入框里打字。不想了再点一次关掉；跑偏了按聊天窗的「停」。
+- ⚠️ 不是所有软件都暴露 UI Automation：Electron / 网页常常只给一个壳，这时她会用 `screenshot` + 坐标点击（眼睛 + 手），精度取决于界面大小；全屏游戏 / 受保护程序可能不接收模拟输入。
+- **精确度从高到低**：`ui_click`（按控件名，退到控件中心）＞ `click_image`（给上一张截图里的像素坐标，工具自动换算）＞ `click`（屏幕绝对坐标，最后手段）。
+  坐标容易偏的原因：截图默认缩到 1600 宽、屏幕 DPI / 多屏原点、模型目测都有误差；`ui_click` 直接拿 UIA 的控件矩形，`click_image` 把缩放和原点交给代码算。
+- ⚠️ 合成鼠标键盘走的是 Win32 `mouse_event` / `SendKeys`，不是驱动级，反作弊/安全软件可能拦截。
+
+**打不开 / 她不动怎么办**
+
+1. **先重启**：Electron 不会热更新 `main.js`。托盘 → 退出，再双击 `启动桌面版.bat`。
+2. 右键 → **测试电脑操作（列窗口）…**：能弹出窗口列表 = PowerShell 桥是通的；弹「桥没通」就把内容发我。
+3. 托盘 → **打开工具日志**（`%APPDATA%\ds-whale-desktop\tool.log`）：
+   - `TURN start computerUse=on computerTool=sent`：这一轮工具确实发给了模型；
+   - `→ computer ...`：模型真的调用了；
+   - `← computer FAIL ...`：哪一步失败（软件没找到 / UIA 点不了 / 坐标不对）。
+4. 如果你用的是**桌面快捷方式 / 安装版**：那是旧包（`release` 里没有 `agent/computer.js` 和 `input.ps1`），
+   先用 `启动桌面版.bat` 跑源码，或者重新 `npm run dist` 之后再装。
+
+#### 她怎么「把活干完」
+
+一轮对话是一个 ReAct 循环：模型要工具 → 工具真跑 → 结果回给模型 → 直到她不再要工具。
+这一版按「像 Claude Code 那样完整干活」补了这些（其中 `ask_user`、提示词分层、
+执行纪律参考了 `D:\company\ai-agent` 的服务端 Agent）：
+
+1. **先看清再动手**：找文件用 `find_files`、搜代码用 `search_files`，不再拿 `read_file` 猜路径；
+   大文件用 `offset` / `limit` 读那一段。
+2. **改前先读、改时精确**：`read_file` → `edit_file`，只动指名的那一处；新建才用 `write_file`。
+3. **做完自己验证**：改完读回关键几行，有测试 / 构建就用 `run_command` 跑一遍，报错继续改。
+4. **多步一口气做完**：用户主动发起的一轮默认给 **6 分钟**（软截止 5 分 30 秒后收口），
+   不再是 90 秒——读几个文件、改几处、跑一次测试不会再被半路收口。
+   工具结果太多时会自动折叠较早的（保留最近 4 条原文），不会把模型窗口撑爆；
+   429 / 5xx / 断网 / 超时这类临时故障会自动重试两次（已经吐过字的不重试，避免气泡重复）。
+   **任务是否完成由她自己判断**：目标达成并做过必要验证就收工，不会拿「需要的话我可以继续」当结尾。
+5. **拿不准就问一次**：几种做法都成立、选错要白干时，她会用 `ask_user` 把方案列在气泡里，
+   你在脚边输入条回「1」/「B」/「保留旧代码」都行；选完她在**同一次运行**里接着做，
+   不会把问题丢回给你再等你开新一轮。两分钟没回，她就按最合理的做，并在结果里说明。
+6. **项目规矩 + 提示词分层**：工作文件夹根目录下的 `AGENTS.md` / `CLAUDE.md` / `.agent.md`
+   会自动读进提示词（最多 4000 字），用法跟 Claude Code 的 `CLAUDE.md` 一样。
+   时间、当轮提示这类**会变的内容不进 system**，而是追加在历史之后 ——
+   system 在整个会话里保持稳定，DeepSeek 的前缀缓存才能一直命中（命中价是未命中的 1/50）。
+7. **提示词精简**：system 只剩四层 —— **人格 + 情绪 + 基础契约 + 默认风格**（外加一行【环境】），
+   参考 ai-agent 的 `prompts/system.ts`。工具怎么用（先读后写、找文件/搜代码、交付目录、
+   截图规矩、删除审批……）**全部写在 `agent/tools.js` 各工具的 description 里** ——
+   工具描述也是 prompt，而且跟着工具走。system 从 ~5.2k 字降到 ~1.8k 字
+   （带上网页层上报的 51 项能力清单约 3.1k）。
+8. **打开浏览器**：说「打开这个网页 / 在浏览器里打开这个链接」时用 `open_url` ——
+   走 Electron 的 `shell.openExternal`，真正弹出默认浏览器；只想读内容用 `web_fetch`，不会弹窗。
+   `run_command` 里写 `start <http(s) 网址>` / `explorer <http(s) 网址>` 也会转到同一个后端。
+9. **文档和能力不够**：PDF/Office 用 `read_document`；读不了就用 `find_capability` 找能力，
+   再用 `describe_capability` / `capability_call`。要装新的会先弹给你选「只这次 / 以后都用 / 不装」，
+   不会自己 `npx`。
 
 审批分三档，判定全在 `agent/guard.js`（纯函数，可单测）：
 
 | 档 | 例 | 结果 |
 | --- | --- | --- |
-| 自动跑 | `dir`、`git status`、`node -v`、`tasklist`、`ipconfig` | 不打扰你，输入条上露一句「我看看」 |
-| 自动跑 | `mkdir`、`copy` 到新名字、`move`、`node 脚本.js`、`node -e` **纯计算**、`npm install/run/test`、`git add/commit/push/pull` | 同上。包管理、版本控制、算个数都不用问你 |
-| 要问 | `del a.txt`、`copy` 盖掉已存在的文件、`write_file` 覆盖已存在的文件、`node -e` 里出现 `fs` / 子进程 / 联网、`git clean`、`git reset --hard`、出界的 `mkdir`、`powershell -Command Get-Process` | 头顶气泡里**问你一句**（见下面「怎么问」），没听出你的意思就当不给 |
-| 直接拒 | `format`、`cmd`、`del /f /s`、`rd /s`、任何 `.bat`、`powershell -EncodedCommand` | 连问都不问，把理由回给模型让它换条路（**「完全放开」档下这一行不再拒**，见下） |
+| 自动跑 | `dir`、`git status`、`node -v`、`tasklist`、`ipconfig`、`findstr`、`find`、`tree`、`more`、`fc`、`ping`、`nslookup`、`netstat`、`tracert`、`set` | 不打扰你，输入条上露一句「我看看」 |
+| 自动跑 | `mkdir`、`copy` 到新名字、`move`、`node 脚本.js`、`node -e` **纯计算**、`npm install/run/test`、`git add/commit/push/pull`、`explorer 文件夹` / `explorer 网址` / `start 网址` | 同上。包管理、版本控制、打开文件夹/网页都不用问你 |
+| 操作电脑 | `computer` 的鼠标 / 键盘 / 控件动作 | 右键开关打开后自动执行；关着时这个工具**根本不发给模型** |
+| 要问 | `del a.txt`、`copy` 盖掉已存在的文件、`write_file` 覆盖已存在的文件、`node -e` 里出现 `fs` / 子进程 / 联网、`git clean`、`git reset --hard`、出界的 `mkdir`、`powershell -Command Get-Process`、`curl` / `wget`、`explorer 一个文件` | 头顶气泡里**问你一句**（见下面「怎么问」），没听出你的意思就当不给 |
+| 直接拒 | `format`、`cmd`、`del /f /s`、`rd /s`、任何 `.bat`、`powershell -EncodedCommand`、`start 一个程序` | 连问都不问，把理由回给模型让它换条路（**「完全放开」档下这一行不再拒**，见下） |
 
 #### 两档开关（右键菜单「审批」）
 
@@ -874,8 +989,9 @@ const SEARCH_RE =
 
 ##### 提示词里也补了一条
 
-`deepseek.js` 的【动手能力】段原来有「没真的调过 web_search，就不许说『我搜了一下』」，
-管的是**事后**不许编。这次在它后面补了一条管**事前**的：
+`deepseek.js` 的长工具段里原来有「没真的调过 web_search，就不许说『我搜了一下』」，
+管的是**事后**不许编（2026-11 精简后这条跟着工具走，写进了 `web_search` 的 description）。
+这次在它后面补了一条管**事前**的：
 
 > **说要搜，就在这一轮真的调 web_search** —— 「我搜一下 / 我看看 / 我查查」不是搜索，
 > 是一句还没兑现的话。只留这样一句就结束，这一轮等于什么都没做，程序会把话推回来让你重做，白等一轮。
@@ -1026,8 +1142,8 @@ deepseek-v4-pro    → 「无法确定」 ×   reasoning 里写着 image unsuppo
 
 ##### 自检
 
-- `node test/see-intent.test.js` —— 40 项，不花钱：两条都在提示词里、紧跟在截图那条后面、
-  落在【动手能力】那段里、条目编号仍然 1~18 连续、`seeHint` 该出才出、闲聊不注入。
+- `node test/see-intent.test.js` —— 32 项，不花钱：screenshot / look_at_image 的工具描述里
+  有「真拿到像素才说话 / 只能要路径」、基础契约 + 默认风格共 10 条、`seeHint` 该出才出、闲聊不注入。
 - `node test/run-electron.js test/see-intent-live.js` —— **真机**，花钱（几分钱）：拿真的 key
   问那一句，看第一轮返回里有没有 `screenshot` 工具调用。**改完提示词就该跑一次** ——
   单测只能证明字写进去了，证明不了她会照做。

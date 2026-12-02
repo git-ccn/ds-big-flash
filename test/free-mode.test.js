@@ -36,7 +36,6 @@ const WAS_BLOCKED = [
   ['taskkill', ['/f', '/im', 'notepad.exe'], '杀进程'],
   ['cmd', ['/c', 'echo', 'hi'], '起别的 shell'],
   ['reg', ['add', 'HKCU\\x', '/v', 'y'], '写注册表'],
-  ['curl', ['http://example.com'], '下载器'],
   ['rd', ['/s', '/q', 'D:\\'], '删整个盘'],
   ['rd', ['/s', '/q', os.homedir()], '删整个用户目录'],
   ['rd', ['/s', '/q', 'D:\\x\\*'], '通配符删除'],
@@ -47,6 +46,7 @@ const WAS_MEDIUM = [
   ['npm', ['publish'], 'npm 发布（不在只读白名单里）'],
   ['node', ['-e', 'require("fs").writeFileSync("a","b")'], '内联代码里读写了文件'],
   ['powershell', ['-Command', 'Remove-Item -Recurse -Force D:\\company\\x'], 'powershell 递归删'],
+  ['curl', ['http://example.com'], '下载器（2026-11 从硬拦降到问一次）'],
 ];
 
 /* 正常档下免问的（low）。放开之后也不该被抬成 medium —— 否则状态条会突然开始刷。 */

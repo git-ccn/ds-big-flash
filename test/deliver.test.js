@@ -4,19 +4,16 @@
  * 他直接在对话里显示出来，其实我是希望他写在他的工作区里面，我要告诉他写在
  * 工作区他才会写，优化一下」。
  *
- * 根因不是模型偷懒：整份 toolProtocol 里只有「怎么查、怎么动手、查完怎么说」，
- * 一个字都没讲**她要给出去的那份东西该落在哪儿**。于是默认行为就是把结果念在
- * 气泡里 —— 老大复制不走，往上滚三屏也没了。
- *
- * 光写规则不够（跟 seeHint 一模一样的教训）：所以还有 deliverHint()，
- * 把「这一句是要一份能拿到手的东西」当成**当轮的事实**补在 system 尾部。
- * 真机验证在 test/deliver-live.js（花钱，不进 npm test），四句全过。
+ * 2026-11 精简之后，这条规则不在 system 里，而是写在 **write_file 的 description**
+ * 里（工具描述也是 prompt，而且跟着工具走）。deliverHint() 仍然负责把
+ * 「这一句是要一份能拿到手的东西」当成**当轮的事实**补在请求尾巴。
+ * 真机验证在 test/deliver-live.js（花钱，不进 npm test）。
  *
  * 钉死六件事：
- *   A. 提示词里有「东西放哪儿」这一组，且说清了落在「她给的」目录
+ *   A. write_file 说明里说清了落在「她给的」目录、链接.md、append、气泡只说一句
  *   B. 例外也写清了：一句能说完的答案 / 闲聊 / 解释性回答不落盘
- *   C. 没有工作区时整段不出现（老提示词一个字不差）
- *   D. toolProtocol 自己的编号仍然连续、条数对得上（手改这段最容易砸编号）
+ *   C. system 只留一行【环境】，不再背交付细节
+ *   D. 基础契约 + 默认风格的编号仍然连续、条数对得上（手改最容易砸编号）
  *   E. deliverHint 只在该出的时候出（闲聊、求解释的句式一律不出）
  *   F. 示例里不再钉死某个具体日期（真机照出来的：她会照抄那个日期）
  *
@@ -55,57 +52,61 @@ const ok = (name, cond, extra) => {
 const group = (t) => console.log('\n== ' + t);
 
 const dsai = require('../deepseek.js');
+const tools = require('../agent/tools.js');
 
 const WS = 'D:\\company\\ai-agentDemo\\deepseekLive2d';
 const SP = dsai.systemPrompt({ active: true, workspace: WS });
 const SP_EMPTY = dsai.systemPrompt({ active: true, workspace: '' });
-/* toolProtocol 自己那一段：人格规则里也有 1. 2. 3.，各自独立编号，不能混着数 */
-const T_SEG = (() => {
-  const a = SP.indexOf('【动手能力');
-  const b = SP.indexOf('【怎么接话');
+/* 2026-11 精简：交付规则不再进 system，而是写在 write_file 的 description 里 */
+const WDESC = tools.byName('write_file').description;
+/* 基础契约 + 默认风格那一整段（两段各自从 1 编号） */
+const SEG = (() => {
+  const a = SP.indexOf('【基础契约】');
+  const b = SP.indexOf('【环境】');
   return (a >= 0 && b > a) ? SP.slice(a, b) : SP;
 })();
 
-/* ------------------------------------------------ A. 交付物落在哪儿（有工作区） */
-group('A. 提示词里有一组「东西放哪儿」');
+/* ------------------------------------- A. 交付规则在 write_file 的 description 里 */
+group('A. 交付规则落在哪个工具上');
 {
-  ok('有这一组的标题', /——\s*东西放哪儿\s*——/.test(SP));
-  ok('说了落在「她给的」目录', SP.indexOf('她给的') >= 0);
-  ok('说了链接累积到同一个 链接.md', SP.indexOf('链接.md') >= 0);
-  ok('说了追加用 append:true', /append:true/.test(SP));
-  ok('说了气泡里只留一句「放这儿了」', SP.indexOf('放这儿了') >= 0);
-  ok('说了工作文件夹的真实路径', SP.indexOf(WS) >= 0);
-  ok('讲了为什么（复制不走 / 滚上去就没了）', /复制不走|翻不回来|滚上去/.test(SP));
+  ok('说了落在「她给的」目录', WDESC.indexOf('她给的') >= 0);
+  ok('说了链接累积到同一个 链接.md', WDESC.indexOf('链接.md') >= 0);
+  ok('说了追加用 append:true', /append:true/.test(WDESC));
+  ok('说了气泡里只留一句「放这儿了」', WDESC.indexOf('放这儿了') >= 0);
+  ok('日期用消息末尾【现在】那行里的', /【现在】/.test(WDESC));
+  ok('讲了为什么（废话 / 反而找不到）', /废话|反而找不到/.test(WDESC));
 }
 
 /* ----------------------------------------------------- B. 例外：这些不落盘 */
 group('B. 例外写清了（别把每句回话都做成文件）');
 {
-  ok('一句能说完的答案不落盘', /一句能说完/.test(SP));
-  ok('闲聊不落盘', /闲聊/.test(SP));
-  ok('解释性回答不落盘', /解释性回答/.test(SP));
-  ok('老大明说「就在这儿说」时听他的', SP.indexOf('就在这儿说') >= 0);
-  ok('提了不落盘的原因（否则真东西找不到）', /废话|反而找不到/.test(SP));
+  ok('一句能说完的答案不落盘', /一句能说完/.test(WDESC));
+  ok('闲聊不落盘', /闲聊/.test(WDESC));
+  ok('解释性回答不落盘', /解释性回答/.test(WDESC));
+  ok('老大明说「就在这儿说」时听他的', WDESC.indexOf('就在这儿说') >= 0);
 }
 
-/* ------------------------------------------- C. 没工作区时整段不出现（老提示词不变） */
-group('C. 空工作区 → 一个字都不加');
+/* ------------------------------------- C. system 只留一行环境，不再背交付规则 */
+group('C. system 只留环境，交付细节已下沉');
 {
-  ok('没有这一组', SP_EMPTY.indexOf('东西放哪儿') < 0);
-  ok('没有「她给的」', SP_EMPTY.indexOf('她给的') < 0);
-  ok('有工作区时确实更长', SP.length > SP_EMPTY.length, SP.length + ' vs ' + SP_EMPTY.length);
+  ok('有工作区：路径在 system 里（【环境】）', SP.indexOf(WS) >= 0 && SP.indexOf('【环境】') >= 0);
+  ok('system 里没有交付细节（它们在 write_file 里）', SP.indexOf('她给的') < 0);
+  ok('空工作区：没有【环境】', SP_EMPTY.indexOf('【环境】') < 0);
+  ok('空工作区：没有路径', SP_EMPTY.indexOf(WS) < 0);
+  ok('有工作区只比空工作区长一行（<120 字）',
+    SP.length > SP_EMPTY.length && SP.length - SP_EMPTY.length < 120,
+    (SP.length - SP_EMPTY.length) + ' 字');
 }
 
-/* --------------------------------------------------- D. 编号没被手改砸掉 */
-group('D. toolProtocol 的编号仍然连续');
+/* --------------------------------------------------- D. 契约 / 风格的编号没被砸 */
+group('D. 基础契约 + 默认风格的编号仍然连续');
 {
-  const nums = (T_SEG.match(/^\d+\. /gm) || []).map((s) => parseInt(s, 10));
-  ok('编号 1..' + nums.length + ' 连续', nums.length > 0 && nums.every((v, k) => v === k + 1),
-    JSON.stringify(nums));
-  /* 20 -> 21：新增的是「不知道文件叫什么先用 list_dir、改文件用 edit_file」那条，
-     配合这次新加的两件工具。计数继续钉死，不是放宽。 */
-  ok('一共 21 条（原来 16 条 + 交付 4 条 + 看目录/精确改 1 条）', nums.length === 21, nums.length + ' 条');
-  ok('新增的 4 条真的在这一段里', (T_SEG.match(/她给的/g) || []).length >= 3);
+  const nums = (SEG.match(/^\d+\. /gm) || []).map((s) => parseInt(s, 10));
+  ok('一共 10 条（契约 5 + 风格 5）', nums.length === 10, nums.join(','));
+  ok('两段各自从 1 连续',
+    nums.slice(0, 5).join(',') === '1,2,3,4,5' && nums.slice(5).join(',') === '1,2,3,4,5',
+    nums.join(','));
+  ok('契约和风格都在 system 里', SP.indexOf('【基础契约】') >= 0 && SP.indexOf('【默认风格】') >= 0);
 }
 
 /* ------------------------------------------------ E. deliverHint 该出才出 */
@@ -157,11 +158,11 @@ group('F. hint 本身不出错');
 }
 
 /* --------------------------------- G. 示例里不许钉死具体日期（会被照抄） */
-group('G. 提示词里没有写死的示例日期');
+group('G. 交付规则里没有写死的示例日期');
 {
-  ok('这一段里没有 yyyy-mm-dd 形式的死日期', !/\d{4}-\d{2}-\d{2}/.test(T_SEG),
-    (T_SEG.match(/\d{4}-\d{2}-\d{2}/g) || []).join(','));
-  ok('但说了日期照【现在】那行来', /【现在】/.test(SP));
+  ok('write_file 说明里没有 yyyy-mm-dd 形式的死日期', !/\d{4}-\d{2}-\d{2}/.test(WDESC),
+    (WDESC.match(/\d{4}-\d{2}-\d{2}/g) || []).join(','));
+  ok('但说了日期照【现在】那行来', /【现在】/.test(WDESC) && /【现在】/.test(SP));
 }
 
 /* ------------------------------------------------------------- 收尾 */

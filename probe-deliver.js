@@ -25,6 +25,7 @@ Module._load = function (req) {
 };
 
 const dsai = require('./deepseek.js');
+const tools = require('./agent/tools.js');
 
 const WS = 'D:\\company\\ai-agentDemo\\deepseekLive2d';
 let fail = 0;
@@ -33,34 +34,38 @@ const ok = (name, cond, extra) => {
   else { console.log('  FAIL ' + name + (extra ? '  ' + extra : '')); fail++; }
 };
 
-console.log('\n=== 1. 提示词里那一段（有工作区）===');
+console.log('\n=== 1. system 结构（有工作区）===');
 const sp = dsai.systemPrompt({ active: true, workspace: WS });
-const i = sp.indexOf('—— 东西放哪儿 ——');
-ok('拼进了「东西放哪儿」这一组', i >= 0);
-if (i >= 0) {
-  const j = sp.indexOf('—— 做完怎么说 ——');
-  console.log(sp.slice(i, j > i ? j : i + 1200).replace(/^/gm, '  ').trim());
-  console.log('  …');
-}
-ok('提到了「她给的」目录', sp.indexOf('她给的') >= 0);
-ok('提到了链接累积到 链接.md', sp.indexOf('链接.md') >= 0);
+/* 2026-11 精简：system 只留人格、情绪、基础契约、默认风格、环境一行 */
+console.log(sp.split('\n').filter((l) => /^【/.test(l)).map((l) => '  ' + l.slice(0, 40)).join('\n'));
+ok('有基础契约', sp.indexOf('【基础契约】') >= 0);
+ok('有默认风格', sp.indexOf('【默认风格】') >= 0);
+ok('有【环境】一行', sp.indexOf('【环境】') >= 0);
 ok('把工作文件夹原样告诉她了', sp.indexOf(WS) >= 0);
+ok('system 不再背交付细节', sp.indexOf('她给的') < 0);
+const WDESC = tools.byName('write_file').description;
+ok('交付规则在 write_file 说明里：她给的', WDESC.indexOf('她给的') >= 0);
+ok('交付规则在 write_file 说明里：链接.md', WDESC.indexOf('链接.md') >= 0);
+ok('交付规则在 write_file 说明里：append:true', /append:true/.test(WDESC));
+console.log('  --- write_file 说明（节选）---');
+console.log('  ' + WDESC.slice(0, 360).replace(/\n/g, '\n  ') + '…');
 
-console.log('\n=== 2. 没配工作区时一个字都不加（老提示词不变）===');
+console.log('\n=== 2. 没配工作区时环境整段省略 ===');
 const sp2 = dsai.systemPrompt({ active: true, workspace: '' });
-ok('空工作区 → 没有这一段', sp2.indexOf('东西放哪儿') < 0);
+ok('空工作区 → 没有【环境】', sp2.indexOf('【环境】') < 0);
 ok('空工作区 → 没有「她给的」', sp2.indexOf('她给的') < 0);
-ok('有工作区比没工作区长', sp.length > sp2.length, sp.length + ' vs ' + sp2.length);
+ok('空工作区 → 没有路径', sp2.indexOf(WS) < 0);
+ok('有工作区只比空工作区长一行', sp.length > sp2.length && sp.length - sp2.length < 120, (sp.length - sp2.length) + ' 字');
 
-console.log('\n=== 3. toolProtocol 自己的编号没被打乱（新段落是分组标题，不占号）===');
-/* 人格规则里也有 1. 2. …，各自独立编号 —— 只看【动手能力】到【怎么接话】之间那一段 */
-const a = sp.indexOf('【动手能力');
-const b = sp.indexOf('【怎么接话');
+console.log('\n=== 3. 基础契约 + 默认风格编号 ===');
+const a = sp.indexOf('【基础契约】');
+const b = sp.indexOf('【环境】');
 const seg = (a >= 0 && b > a) ? sp.slice(a, b) : sp;
 const nums = (seg.match(/^\d+\. /gm) || []).map((s) => parseInt(s, 10));
-const seq = nums.every((v, k) => v === k + 1);
-ok('工具规则编号 1..' + nums.length + ' 连续', seq && nums.length > 0, JSON.stringify(nums));
-ok('新增的 4 条在里面（比原来的 16 条多）', nums.length === 20, nums.length + ' 条');
+ok('一共 10 条（契约 5 + 风格 5）', nums.length === 10, JSON.stringify(nums));
+ok('两段各自从 1 连续',
+  nums.slice(0, 5).join(',') === '1,2,3,4,5' && nums.slice(5).join(',') === '1,2,3,4,5',
+  JSON.stringify(nums));
 
 console.log('\n=== 4. deliverHint：该出才出 ===');
 const cases = [

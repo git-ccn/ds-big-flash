@@ -140,6 +140,9 @@ class McpClient {
     this.env = c.env && typeof c.env === 'object' ? c.env : {};
     this.cwd = c.cwd ? String(c.cwd) : undefined;
     this.timeoutMs = Number(c.timeout_ms) > 0 ? Number(c.timeout_ms) : 20000;
+    /* 按需挂载的 MCP 用 restricted_env：只给 PATH/APPDATA 这类必需项，
+     * 绝不把主进程里的 API key 递给一个从网上下载的 server。 */
+    this.restrictedEnv = c.restricted_env === true;
     this.onLog = (opts && typeof opts.onLog === 'function') ? opts.onLog : function () {};
 
     this.child = null;
@@ -166,9 +169,12 @@ class McpClient {
     }
 
     this.t = resolveTarget(this.command, this.args);
+    /* restricted_env：按需 MCP 只继承跑程序必需的环境变量（见 agent/guard.js 的
+     * buildEnv），绝不把 API key 递出去。启动时配置的 MCP 保持原行为。 */
+    const baseEnv = this.restrictedEnv ? require('../guard').buildEnv() : process.env;
     this.child = spawn(this.t.file, this.t.args, {
       cwd: this.cwd,
-      env: Object.assign({}, process.env, this.env),
+      env: Object.assign({}, baseEnv, this.env),
       stdio: ['pipe', 'pipe', 'pipe'],
       // 显式写出来，让它成为一个「看见就会想为什么」的决定
       shell: false,
@@ -411,7 +417,15 @@ class McpClient {
     }
 
     try { child.stdin.end(); } catch (e) { /* 已经关了 */ }
-    try { child.kill(); } catch (e) { /* 已经死了 */ }
+    /* Windows 上 child.kill() 只杀直接子进程；npx → cmd → node server 这三层里
+     * 死掉的可能只是最外层，孙进程会留下来占内存。用 taskkill /T /F 收整棵树。
+     * force：即使 cmd 已经退了，也要按 pid 把可能残留的子进程一起收掉。 */
+    try {
+      const { killTree } = require('../exec');
+      await killTree(child, { force: true });
+    } catch (e) {
+      try { child.kill(); } catch (e2) { /* 已经死了 */ }
+    }
     this.child = null;
   }
 }

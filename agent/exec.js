@@ -56,7 +56,7 @@ const { buildEnv, psScriptPath } = require('./guard');
 
 const TAIL_LIMIT = 64 * 1024;     // 单路输出留多少字符
 const DEFAULT_TIMEOUT = 20_000;   // 单条命令上限
-const MAX_TIMEOUT = 120_000;      // 模型要更长也不给
+const MAX_TIMEOUT = 300_000;      // 模型要更长也不给（装依赖 / 跑测试这类慢活要留够）
 
 /* 滚动尾巴：只留最后 limit 个字符，但**记得**一共丢了多少。
  * 用字符串拼接是因为 setEncoding('utf8') 已经把多字节字符切好了，
@@ -93,9 +93,12 @@ function makeTail(limit) {
  * child.kill() 只打死直接子进程，node 起的孙进程（比如 npm 起的 node）会留成孤儿。
  * 这个函数是**即发即忘**的：它报的是"已经叫去杀了"，不是"已经死了"。
  * 真正的"没了"由调用方 await close 来确认。 */
-function killTree(child) {
+function killTree(child, opts) {
+  const force = !!(opts && opts.force);
   return new Promise((resolve) => {
-    if (!child || child.exitCode !== null || child.signalCode !== null) return resolve();
+    /* force：调用方明确知道「主进程可能已经退了，但孙进程还在」时用
+     * （MCP 的 npx/cmd 包装层比真正的 server 先退就是这种情况）。 */
+    if (!child || (!force && (child.exitCode !== null || child.signalCode !== null))) return resolve();
     const pid = child.pid;
     if (!pid) return resolve();
     if (process.platform === 'win32') {
