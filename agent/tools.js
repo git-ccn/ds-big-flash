@@ -564,6 +564,11 @@ const TOOLS = [
       '**PDF / Word / PPT / Excel 不要用它** —— 用 read_document；图片用 look_at_image。' +
       '**文件很大时别一口气全读**：传 offset（从第几行起，从 1 开始）和 limit（读几行，默认 400，最多 2000），' +
       '它会带行号返回那一段，方便你接着用 edit_file 精确改。行号只是定位用，old_string 不要带行号。' +
+      '**单次结果最多约 8000 字**：要的行数太多时会自动少给几行，并明确写出这次到第几行、下一次 offset 是多少；' +
+      '照着返回的 offset 接着读，不要自己猜。只想找某段逻辑/某个函数，先用 **search_files** 定位，' +
+      '不要为了找一处把整份长文档从头读到尾。' +
+      '**读长项目/长文档时**：边读边把每段要点用 write_file（append:true）追加到工作区笔记文件，' +
+      '最后按笔记写文章/总结 —— 这样即使较早的工具结果被上下文折叠，要点也不会丢。' +
       'AppData / .ssh 这类放配置和密钥的目录碰不了（会直接报错）。',
     parameters: {
       type: 'object',
@@ -621,17 +626,46 @@ const TOOLS = [
             };
           }
           const start = offset;
-          const end = Math.min(total, start + limit - 1);
-          const seg = lines.slice(start - 1, end);
+          const wantedEnd = Math.min(total, start + limit - 1);
           const width = String(total).length;
-          const body = seg.length
-            ? seg.map((ln, k) => String(start + k).padStart(width) + '│ ' + ln).join('\n')
-            : '（这一段是空的）';
+
+          /* 单条工具结果最终还会被 loop 截到 RESULT_MAX（8000 字）。这里先按
+           * 预算少给几行 —— 否则会出现「头部写第 151–550 行、正文只有一半」，
+           * 模型以为读到了，实际后面的行被悄悄砍掉，接着 offset 就从错的位置续读。
+           * 头部/尾部留 700 字余量，保证整个结果不超过 8000。 */
+          const bodyBudget = RESULT_MAX - 700;
+          const seg = [];
+          let used = 0;
+          let end = start - 1;
+          for (let ln = start; ln <= wantedEnd; ln++) {
+            const prefix = String(ln).padStart(width) + '│ ';
+            const textLine = lines[ln - 1] == null ? '' : lines[ln - 1];
+            const rendered = prefix + textLine;
+            const cost = rendered.length + (seg.length ? 1 : 0);
+            if (seg.length && used + cost > bodyBudget) break;
+            if (!seg.length && rendered.length > bodyBudget) {
+              /* 单行就超预算（压缩过的 JS / 超长 JSON）：只给前一段，
+               * 并明确告诉模型这一行没给全。 */
+              const keep = Math.max(1, bodyBudget - prefix.length - 40);
+              seg.push(prefix + textLine.slice(0, keep) + '…（这一行太长，已截断）');
+              used = bodyBudget;
+              end = ln;
+              break;
+            }
+            seg.push(rendered);
+            used += cost;
+            end = ln;
+          }
+          if (end < start) end = start;   // 空文件/空行也至少标一行，不让头部出现 1–0
+          const body = seg.length ? seg.join('\n') : '（这一段是空的）';
+          const footer = end < total
+            ? '\n\n（' + (end < wantedEnd ? '单次结果有长度上限，这次只到第 ' + end + ' 行；' : '') +
+              '后面还有 ' + (total - end) + ' 行，接着传 offset=' + (end + 1) + '）'
+            : '';
           return {
             ok: true,
             text: '文件：' + args.path + '（共 ' + total + ' 行，第 ' + start + '–' + end + ' 行）\n'
-              + '（行号只是给你定位用的，edit_file 的 old_string 不要带行号）\n\n' + body +
-              (end < total ? '\n\n（后面还有 ' + (total - end) + ' 行，接着传 offset=' + (end + 1) + '）' : ''),
+              + '（行号只是给你定位用的，edit_file 的 old_string 不要带行号）\n\n' + body + footer,
           };
         }
 

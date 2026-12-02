@@ -98,8 +98,12 @@ const TOOL_TEXT_MAX = tools.RESULT_MAX;
  * 到线以后把**较早的**工具结果折叠成一句占位（角色和 tool_call_id 都不动，
  * 不然上游会因为「tool_call 没有呼应」整段拒绝），最近几条保持原样。
  * 这不是 Claude Code 那种摘要压缩，但它是确定性的、不额外花钱、也绝不会把
- * 「工具结果」和「模型说的话」搞混。 */
-const CONTEXT_BUDGET = 80_000;
+ * 「工具结果」和「模型说的话」搞混。
+ *
+ * 100k 是给「读长文档/整项目」留的余量：convo 里还包括 system 和历史
+ * （历史窗口本身封顶 3.2 万字），工具 schema 和输出另算。整体仍给 128k
+ * 的模型窗口留出约 20k，不会因为多读几段就顶到 400。 */
+const CONTEXT_BUDGET = 100_000;
 const KEEP_RECENT_TOOL = 4;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

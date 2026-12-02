@@ -43,6 +43,10 @@ function fresh() {
   fs.writeFileSync(path.join(TMP, 'crlf.txt'), 'one\r\ntwo\r\nthree\r\n', 'utf8');
   fs.writeFileSync(path.join(SRC, 'deep.txt'),
     'l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13\nl14\nl15\n', 'utf8');
+  /* 每行都超过 100 字：用来验证单次结果不会超过 loop 的 8000 字上限，
+   * 并且返回的「第 x–y 行」和下一次 offset 是真实、连续的。 */
+  fs.writeFileSync(path.join(TMP, 'long.txt'),
+    Array.from({ length: 300 }, (_, i) => 'L' + (i + 1) + ' ' + 'x'.repeat(100)).join('\n'), 'utf8');
 }
 
 (async () => {
@@ -180,6 +184,35 @@ function fresh() {
 
     const binRead = await tools.call('read_file', JSON.stringify({ path: 'binary.bin' }), {});
     ok('二进制文件如实说读不了（不喂乱码）', binRead.ok === false && /二进制/.test(binRead.text), binRead.text);
+  }
+
+  /* ------------------------------------------- read_file：单次结果的长度上限 */
+  {
+    console.log('-- read_file 自动少给几行，不静默截断');
+    const first = await tools.call('read_file', JSON.stringify({ path: 'long.txt', offset: 1, limit: 300 }), {});
+    const m = first.text.match(/第 (\d+)–(\d+) 行/);
+    ok('返回真实的行范围，不假装读到 300 行', first.ok && m && Number(m[1]) === 1 && Number(m[2]) < 300,
+      first.text.slice(0, 160));
+    ok('单次结果不超过 loop 的 8000 字上限', first.text.length <= 8000, String(first.text.length));
+    ok('末尾给出下一次 offset', m && first.text.indexOf('offset=' + (Number(m[2]) + 1)) >= 0, first.text.slice(-160));
+
+    /* 连续读到尾：所有行号必须恰好覆盖 1..300，不能有洞、不能重复。
+     * 这是「头部说读了 151–550，正文被砍掉一半」那个 bug 的回归测试。 */
+    const seen = [];
+    let off = 1;
+    let guard = 0;
+    while (off <= 300 && guard < 20) {
+      const r = await tools.call('read_file', JSON.stringify({ path: 'long.txt', offset: off }), {});
+      const mm = r.text.match(/第 (\d+)–(\d+) 行/);
+      if (!mm) break;
+      const s = Number(mm[1]);
+      const e = Number(mm[2]);
+      for (let i = s; i <= e; i++) seen.push(i);
+      off = e + 1;
+      guard++;
+    }
+    ok('分段读能连续覆盖 1..300 行，没有洞', seen.length === 300 &&
+      seen.every((v, i) => v === i + 1), '共 ' + seen.length + ' 行，guard=' + guard);
   }
 
   /* ---------------------------------------------------- edit_file 的 CRLF */
