@@ -14,6 +14,7 @@ contextBridge.exposeInMainWorld('dsChat', {
   clear: () => ipcRenderer.invoke('chat:clear'),
 
   setKey: (k) => ipcRenderer.invoke('chat:set-key', k),
+  setGptKey: (k) => ipcRenderer.invoke('chat:set-gpt-key', k),
   setModel: (m) => ipcRenderer.invoke('chat:set-model', m),
 
   close: () => ipcRenderer.send('chat:close'),

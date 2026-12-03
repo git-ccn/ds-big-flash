@@ -44,7 +44,8 @@ ok('有【环境】一行', sp.indexOf('【环境】') >= 0);
 ok('把工作文件夹原样告诉她了', sp.indexOf(WS) >= 0);
 ok('system 不再背交付细节', sp.indexOf('她给的') < 0);
 const WDESC = tools.byName('write_file').description;
-ok('交付规则在 write_file 说明里：她给的', WDESC.indexOf('她给的') >= 0);
+ok('交付规则在 write_file 说明里：工作文件夹 / 可建子目录',
+  WDESC.indexOf('工作文件夹') >= 0 && WDESC.indexOf('子目录') >= 0 && WDESC.indexOf('她给的') < 0);
 ok('交付规则在 write_file 说明里：链接.md', WDESC.indexOf('链接.md') >= 0);
 ok('交付规则在 write_file 说明里：append:true', /append:true/.test(WDESC));
 console.log('  --- write_file 说明（节选）---');
@@ -93,7 +94,7 @@ console.log('\n=== 5. 出的时候说了什么 ===');
 const h = dsai.deliverHint('给我一个网址链接');
 console.log('  ' + JSON.stringify(h));
 ok('带上了老大原话片段', h.indexOf('给我一个网址链接') >= 0);
-ok('点了「她给的」目录', h.indexOf('她给的') >= 0);
+ok('点了工作文件夹（不固定套目录）', h.indexOf('工作文件夹') >= 0 && h.indexOf('她给的') < 0);
 ok('点了别整段打在对话里', h.indexOf('别把内容整段打在对话里') >= 0);
 ok('没有超长', h.length < 400, h.length + ' 字');
 

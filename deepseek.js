@@ -1,5 +1,5 @@
 /* ===========================================================================
- * DS鲸鱼娘 · 桌宠对话 —— DeepSeek API 封装（主进程专用，零依赖）
+ * DS鲸鱼娘 · 桌宠对话 —— DeepSeek / OpenAI(GPT) 聊天封装（主进程专用，零依赖）
  *
  * 为什么单独一个文件：
  *   1. API Key 只存在主进程。渲染层（网页 / 聊天窗）开着 devtools 也抄不走。
@@ -12,6 +12,10 @@
  *   - 模型：deepseek-flash / deepseek-v4-pro
  *   - 默认开启思考模式；thinking:{type:'disabled'} 或 reasoning_effort:'none' 可关
  *   - 流式返回 SSE，以 "data: [DONE]" 结尾
+ *
+ * OpenAI（api.openai.com/v1）是同一套 chat/completions + SSE + tool_calls 形状，
+ * 差别只在 host/path 和「没有 thinking 字段」。服务商映射统一放在
+ * agent/providers.js，这里不散写 if (gpt) 分支。
  * ========================================================================= */
 'use strict';
 
@@ -19,14 +23,13 @@ const fs = require('fs');
 const path = require('path');
 const https = require('https');
 const { StringDecoder } = require('string_decoder');
-const { app, safeStorage } = require('electron');
+const { app, safeStorage, net } = require('electron');
 const { makeToolAccumulator } = require('./agent/stream-acc');
+const providersLib = require('./agent/providers');
 
 /* ------------------------------------------------------------------ 常量 */
-const API_HOST = 'api.deepseek.com';
-const API_PATH = '/chat/completions';
-const MODELS = ['deepseek-flash', 'deepseek-v4-pro'];
-const DEFAULT_MODEL = 'deepseek-flash';
+const MODELS = providersLib.MODELS.map((m) => m.id);
+const DEFAULT_MODEL = providersLib.DEFAULT_MODEL;
 const IDLE_TIMEOUT = 45000;      // socket 空闲多久算超时（有数据就重置）
 const MAX_TOKENS = 600;          // 她一次只说一两句，600 绰绰有余
 
@@ -38,7 +41,7 @@ const PERSONA_RULES = [
   '1. 每次只回 1~2 句，总共不超过 60 个汉字，像微信聊天，不像写文章。',
   '2. 不用 markdown、列表、加粗、代码块，不用 emoji，不用括号写动作描写。',
   '3. 自称「我」，称呼对方「老大」。',
-  '4. 不主动提自己是 AI / 语言模型；被问就大方承认是 DeepSeek 驱动的桌宠。',
+  '4. 不主动提自己是 AI / 语言模型；被问就大方承认是桌面上的鲸鱼娘桌宠，背后用 DeepSeek 或 GPT 跑。',
   '5. 拿不准就查（你手上有 web_search），查完仍不确定就直说不知道，绝不编造事实、链接、数字。人名、机构、价格、版本号、比分、网址、以及「现在 / 最近」的事，就算你觉得知道也要先搜 —— 你记忆里的多半是旧的。',
   '6. 遇到违法、危险、露骨的话题轻轻带过，别长篇说教。',
 ].join('\n');
@@ -152,14 +155,30 @@ function prefs() { return readJson(prefsPath()); }
 
 function model() {
   const m = String(prefs().model || '').trim();
-  return MODELS.includes(m) ? m : DEFAULT_MODEL;
+  return providersLib.isModel(m) ? m : DEFAULT_MODEL;
 }
 
 function setModel(m) {
   const v = String(m || '').trim();
-  if (!MODELS.includes(v)) return { ok: false, model: model() };
+  if (!providersLib.isModel(v)) return { ok: false, model: model() };
   writeJson(prefsPath(), Object.assign(prefs(), { model: v }));
   return { ok: true, model: v };
+}
+
+/** 当前模型属于哪个服务商：deepseek / openai */
+function provider() { return providersLib.providerOf(model()); }
+function modelMeta(id) {
+  const m = providersLib.modelMeta(id || model());
+  return Object.assign({}, m, { providerLabel: providersLib.providerInfo(m.provider).label });
+}
+function modelList() {
+  return providersLib.modelList().map((m) => Object.assign({}, m, {
+    providerLabel: providersLib.providerInfo(m.provider).label,
+  }));
+}
+/** 当前模型该用哪把钥匙（或指定模型的那把）。 */
+function keyForModel(id) {
+  return providersLib.providerOf(id || model()) === 'openai' ? getGptKey() : getApiKey();
 }
 
 function personaById(id) { return PERSONAS.find((p) => p.id === id) || null; }
@@ -192,58 +211,123 @@ function personaList() { return PERSONAS.map((p) => ({ id: p.id, label: p.label 
  * 存放：userData/secret.json —— 单独一个文件，绝不写进 config.json。
  * 加密：Windows 上走 safeStorage（DPAPI，绑定当前用户账户）；
  *       系统不支持加密时降级成 base64 并标记 plain，UI 会明确提示。
- * 优先级：环境变量 DEEPSEEK_API_KEY > 本地保存的 key
- *       —— 这样开发时 export 一下就能覆盖，不用来回删文件。 */
-function getApiKey() {
-  const env = String(process.env.DEEPSEEK_API_KEY || '').trim();
-  if (env) return { key: env, source: 'env' };
-
-  const s = readJson(secretPath());
-  if (!s.apiKey) return { key: '', source: 'none' };
-
-  if (s.enc === 'dpapi') {
+ * 优先级：环境变量 DEEPSEEK_API_KEY / OPENAI_API_KEY > 本地保存的 key
+ *       —— 这样开发时 export 一下就能覆盖，不用来回删文件。
+ *
+ * 同一个文件里存两把钥匙：
+ *   apiKey / enc                         DeepSeek
+ *   gptApiKey / gptEnc                   GPT（OpenAI）
+ * 两个保存函数都必须**先读后写**，否则清一把会把另一把顺手抹掉。 */
+function decryptStored(s, valueField, encField, label) {
+  if (!s[valueField]) return { key: '', source: 'none' };
+  if (s[encField] === 'dpapi') {
     try {
-      return { key: safeStorage.decryptString(Buffer.from(s.apiKey, 'base64')), source: 'file' };
+      return { key: safeStorage.decryptString(Buffer.from(s[valueField], 'base64')), source: 'file' };
     } catch (e) {
-      console.error('[dsai] 本地 key 解密失败：' + e.message);
+      console.error('[dsai] 本地 ' + label + ' key 解密失败：' + e.message);
       return { key: '', source: 'broken' };
     }
   }
-  if (s.enc === 'plain') {
-    return { key: Buffer.from(s.apiKey, 'base64').toString('utf8'), source: 'file' };
+  if (s[encField] === 'plain') {
+    return { key: Buffer.from(s[valueField], 'base64').toString('utf8'), source: 'file' };
   }
   return { key: '', source: 'none' };
 }
 
-function saveApiKey(key) {
-  const raw = String(key || '').trim();
-  if (!raw) {
-    try { fs.unlinkSync(secretPath()); } catch (e) { /* 本来就没有 */ }
-    return { ok: true, storage: 'none' };
-  }
-  let enc = 'plain';
-  let stored;
-  if (safeStorage.isEncryptionAvailable()) {
-    stored = safeStorage.encryptString(raw).toString('base64');
-    enc = 'dpapi';
-  } else {
-    stored = Buffer.from(raw, 'utf8').toString('base64');
-    enc = 'plain';
-  }
-  const ok = writeJson(secretPath(), { apiKey: stored, enc, savedAt: new Date().toISOString() });
-  return { ok, storage: enc };
+function getApiKey() {
+  const env = String(process.env.DEEPSEEK_API_KEY || '').trim();
+  if (env) return { key: env, source: 'env' };
+  return decryptStored(readJson(secretPath()), 'apiKey', 'enc', 'DeepSeek');
 }
 
-function state() {
-  const k = getApiKey();
+function getGptKey() {
+  const env = String(process.env.OPENAI_API_KEY || '').trim();
+  if (env) return { key: env, source: 'env' };
+  return decryptStored(readJson(secretPath()), 'gptApiKey', 'gptEnc', 'GPT');
+}
+
+/** secret.json 空了就删文件，别留一个 {} 让人以为还有东西。 */
+function writeSecret(s) {
+  const clean = s && typeof s === 'object' ? s : {};
+  if (!Object.keys(clean).length) {
+    try { fs.unlinkSync(secretPath()); } catch (e) { /* 本来就没有 */ }
+    return true;
+  }
+  return writeJson(secretPath(), clean);
+}
+
+function encryptKey(raw) {
+  if (safeStorage.isEncryptionAvailable()) {
+    return { stored: safeStorage.encryptString(raw).toString('base64'), enc: 'dpapi' };
+  }
+  return { stored: Buffer.from(raw, 'utf8').toString('base64'), enc: 'plain' };
+}
+
+function saveApiKey(key) {
+  const raw = String(key || '').trim();
   const s = readJson(secretPath());
+  if (!raw) {
+    delete s.apiKey; delete s.enc; delete s.savedAt;
+    return { ok: writeSecret(s), storage: 'none' };
+  }
+  const p = encryptKey(raw);
+  s.apiKey = p.stored;
+  s.enc = p.enc;
+  s.savedAt = new Date().toISOString();
+  return { ok: writeSecret(s), storage: p.enc };
+}
+
+function saveGptKey(key) {
+  const raw = String(key || '').trim();
+  const s = readJson(secretPath());
+  if (!raw) {
+    delete s.gptApiKey; delete s.gptEnc; delete s.gptSavedAt;
+    return { ok: writeSecret(s), storage: 'none' };
+  }
+  const p = encryptKey(raw);
+  s.gptApiKey = p.stored;
+  s.gptEnc = p.enc;
+  s.gptSavedAt = new Date().toISOString();
+  return { ok: writeSecret(s), storage: p.enc };
+}
+
+/** 某个服务商的 key 状态：只回脱敏信息，明文 key 不离开主进程。 */
+function providerKeyState(providerId) {
+  const id = providerId === 'openai' ? 'openai' : 'deepseek';
+  const info = providersLib.PROVIDERS[id];
+  const k = id === 'openai' ? getGptKey() : getApiKey();
+  const s = readJson(secretPath());
+  const enc = id === 'openai' ? s.gptEnc : s.enc;
   return {
-    model: model(),
-    models: MODELS.slice(),
+    provider: id,
+    providerLabel: info.label,
+    keyEnv: info.keyEnv,
     hasKey: !!k.key,
     keySource: k.source,                       // env / file / none / broken
-    encrypted: s.enc === 'dpapi',
-    storage: s.enc || 'none',                  // dpapi / plain / none
+    encrypted: enc === 'dpapi',
+    storage: enc || 'none',                    // dpapi / plain / none
+  };
+}
+
+function gptState() { return providerKeyState('openai'); }
+
+function state() {
+  const m = model();
+  const meta = modelMeta(m);
+  const sel = providerKeyState(meta.provider);
+  return {
+    model: m,
+    models: MODELS.slice(),
+    modelList: modelList(),
+    provider: meta.provider,
+    providerLabel: meta.providerLabel,
+    keyEnv: sel.keyEnv,
+    hasKey: sel.hasKey,
+    keySource: sel.keySource,                  // env / file / none / broken
+    encrypted: sel.encrypted,
+    storage: sel.storage,                      // dpapi / plain / none
+    deepseek: providerKeyState('deepseek'),
+    gpt: providerKeyState('openai'),
     dataDir: app.getPath('userData'),          // UI 里显示给老大看，方便自己删
   };
 }
@@ -660,8 +744,8 @@ function deliverHint(lastUserText) {
   if (!DELIVER_VERB.test(t)) return '';
   if (DELIVER_EXPLAIN.test(t)) return '';
   return '\n\n（老大这句是要一份**能拿到手的东西**（「' + t.slice(0, 40) + '」），不是要你在这儿聊给他听。'
-    + '内容写成文件放进工作文件夹的「她给的」目录，链接追加进 她给的/链接.md；'
-    + '气泡里只留一句「放这儿了：她给的/xxx」加一句说明。别把内容整段打在对话里 —— 他要的是那一样东西。）';
+    + '内容写成文件放进工作文件夹（可以按内容建子目录，但不要固定套某个交付子目录），链接追加进 链接.md；'
+    + '气泡里只留一句「放这儿了：xxx」加一句说明。别把内容整段打在对话里 —— 他要的是那一样东西。）';
 }
 
 /* 她主动开口那一轮「内部提示」。不进 history、不给老大看，用完就丢。
@@ -775,19 +859,28 @@ function systemPrompt(runtime) {
 }
 
 /* ---------------------------------------------------------- 错误翻译成人话 */
-function describeError(err) {
+function describeError(err, providerId) {
+  const pinfo = providersLib.providerInfo(providerId);
   const msg = String((err && err.message) || err || '');
   if (err && err.status) {
     const s = err.status;
     if (s === 401) return { code: 'auth', message: 'API Key 无效或已失效，去设置里重新填一下' };
-    if (s === 402) return { code: 'balance', message: '账户余额不足，得先去 DeepSeek 平台充点钱' };
-    if (s === 429) return { code: 'rate', message: '请求太频繁了，等几秒再说' };
+    if (s === 402) return { code: 'balance', message: '账户余额不足，得先去 ' + pinfo.label + ' 平台充点钱' };
+    if (s === 429) {
+      /* OpenAI 的「没额度」也是 429（insufficient_quota / no credits），
+       * 不能一律说成「太频繁」——老大去等或重试都不会好。 */
+      const d = String(err.detail || '');
+      if (/insufficient_quota|no credits|credit_balance|quota|billing/i.test(d)) {
+        return { code: 'balance', message: pinfo.label + ' 账户没有可用额度：' + (d || '去平台充值') };
+      }
+      return { code: 'rate', message: '请求太频繁了，等几秒再说' };
+    }
     if (s === 400) return { code: 'bad', message: '请求被拒：' + (err.detail || msg) };
-    if (s >= 500) return { code: 'server', message: 'DeepSeek 服务器那边有点问题（' + s + '），等会儿再试' };
+    if (s >= 500) return { code: 'server', message: pinfo.label + ' 服务器那边有点问题（' + s + '），等会儿再试' };
     return { code: 'http', message: '接口返回 ' + s + '：' + (err.detail || msg) };
   }
   if (/ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|ENETUNREACH/.test(msg)) {
-    return { code: 'network', message: '连不上 api.deepseek.com，检查下网络或代理' };
+    return { code: 'network', message: '连不上 ' + pinfo.host + '，检查下网络或代理' };
   }
   if (/TIMEOUT/.test(msg)) return { code: 'timeout', message: '等了太久没回应，可能网太慢了' };
   if (/ABORT/.test(msg)) return { code: 'abort', message: 'aborted' };
@@ -801,11 +894,21 @@ function describeError(err) {
  * 关键点：SSE 按行切，不能按 chunk 切 —— 一个汉字可能被拆在两个 chunk 里，
  * 所以必须过一遍 StringDecoder，否则会出现乱码方块。 */
 let currentReq = null;
+/* net 的 ClientRequest 不能覆盖 destroy：Chromium 内部会反复调它，请求直接坏掉。
+ * 所以把「怎么掐断」单独存一个函数，abort() 优先走它。 */
+let currentAbort = null;
 
 function abort() {
-  if (currentReq) {
-    try { currentReq.destroy(Object.assign(new Error('ABORT'), { abortedByUser: true })); } catch (e) { /* 已结束 */ }
-    currentReq = null;
+  const r = currentReq;
+  const stop = currentAbort;
+  currentReq = null;
+  currentAbort = null;
+  if (stop) {
+    try { stop(); } catch (e) { /* 已结束 */ }
+    return;
+  }
+  if (r) {
+    try { r.destroy(Object.assign(new Error('ABORT'), { abortedByUser: true })); } catch (e) { /* 已结束 */ }
   }
 }
 
@@ -818,16 +921,21 @@ function stream(opts) {
    * 截断的 arguments 不是合法 JSON，模型只能白重试一次。 */
   const toolsIn = Array.isArray(opts && opts.tools) ? opts.tools : null;
   const maxTokens = Math.min(Math.max(Number(opts && opts.maxTokens) || MAX_TOKENS, 200), 8192);
+  const meta = providersLib.modelMeta(m || DEFAULT_MODEL);
+  const pinfo = providersLib.providerInfo(meta.provider);
   abort();
 
-  const payload = JSON.stringify(Object.assign({
-    model: m || DEFAULT_MODEL,
+  const body = {
+    model: meta.id,
     messages: messages || [],
     stream: true,
-    thinking: { type: 'disabled' },   // 桌宠要秒回，不能让她先默念半天
     temperature: 1.0,
     max_tokens: maxTokens,
-  }, toolsIn && toolsIn.length ? {
+  };
+  /* DeepSeek 专有：关掉思考模式，桌宠要秒回。OpenAI 没有这个字段，带上会 400。 */
+  if (pinfo.thinking) body.thinking = { type: 'disabled' };
+
+  const payload = JSON.stringify(Object.assign(body, toolsIn && toolsIn.length ? {
     tools: toolsIn,
     /* 只能是 auto。thinking 打开时 tool_choice:'required' 官方直接回 400 */
     tool_choice: 'auto',
@@ -844,20 +952,29 @@ function stream(opts) {
   const toolAcc = makeToolAccumulator();
   const split = createMoodSplitter({ onDelta: onDelta, onMood: onMoodCb, onUse: onUseCb });
 
+  /* OpenAI 走 Electron 的 net：它用 Chromium 网络栈，会遵守 Windows 系统代理。
+   * Node 的 https 不读系统代理 —— 这台机器上直连 api.openai.com 会超时，
+   * 而 DeepSeek 是境内直连，保持 https 就行。 */
+  const useNet = pinfo.id === 'openai' && net && typeof net.request === 'function';
+  let req = null;
+  let netIdle = null;
+  let abortReason = '';
+
   const finish = (err, aborted) => {
     if (finished) return;
     finished = true;
+    if (netIdle) { clearTimeout(netIdle); netIdle = null; }
     /* 只清「自己那条」。长期记忆的后台压缩（agent/memory.js）也会借 stream()，
        两条请求会同时存在；落后那条的 finish 若无条件置空，就会把别人正在跑的
        引用抹掉 —— 之后 abort()（点「停」/超时）就掐不断它了。 */
-    if (currentReq === req) currentReq = null;
+    if (currentReq === req) { currentReq = null; currentAbort = null; }
     if (err) {
       /* ⚠️ 出错 / 被掐时也要把**已经吐出来的正文**交出去。
        *
        * `split.text` 在这之前已经一段段推给了 onDelta（界面上早就显示了），
        * 所以这里返回空就等于「刚说完又被藏掉」—— 撞 TURN_TIMEOUT 时正会发生这种事。
        * 调用方用 `err.text` 兜底（见 main.js 的 ask 与 agent/loop.js 的 lastText）。 */
-      const info = aborted ? { code: 'abort', message: 'aborted' } : describeError(err);
+      const info = aborted ? { code: 'abort', message: 'aborted' } : describeError(err, pinfo.id);
       info.text = split.text;
       if (onFail) onFail(info);
       return;
@@ -871,24 +988,27 @@ function stream(opts) {
     }
   };
 
-  const req = https.request({
-    host: API_HOST,
-    port: 443,
-    path: API_PATH,
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': 'Bearer ' + String(apiKey || ''),
-      'Accept': 'text/event-stream',
-      'Content-Length': Buffer.byteLength(payload),
-    },
-  }, (res) => {
+  /* net 请求没有 setTimeout，自己挂一根空闲表；有数据就重置。 */
+  const armNetIdle = () => {
+    if (!useNet) return;
+    if (netIdle) clearTimeout(netIdle);
+    netIdle = setTimeout(() => {
+      if (finished) return;
+      abortReason = 'timeout';
+      try { req.abort(); } catch (e) { /* 已经没了 */ }
+      finish(Object.assign(new Error('TIMEOUT')), false);
+    }, IDLE_TIMEOUT);
+    if (netIdle.unref) netIdle.unref();
+  };
+
+  const onResponse = (res) => {
     status = res.statusCode || 0;
 
     if (status !== 200) {
-      res.setEncoding('utf8');
-      res.on('data', (c) => { errBody += c; });
+      const chunks = [];
+      res.on('data', (c) => chunks.push(Buffer.from(c)));
       res.on('end', () => {
+        errBody = Buffer.concat(chunks).toString('utf8');
         let detail = '';
         try {
           const j = JSON.parse(errBody);
@@ -896,6 +1016,7 @@ function stream(opts) {
         } catch (e) { detail = errBody.slice(0, 200); }
         finish(Object.assign(new Error('HTTP ' + status), { status, detail }));
       });
+      res.on('error', (e) => finish(e, false));
       return;
     }
 
@@ -937,6 +1058,7 @@ function stream(opts) {
     };
 
     res.on('data', (chunk) => {
+      if (useNet) armNetIdle();
       buf += dec.write(chunk);
       let idx;
       while ((idx = buf.indexOf('\n')) >= 0) {
@@ -954,9 +1076,64 @@ function stream(opts) {
     });
 
     res.on('error', (e) => finish(e, false));
-  });
+  };
+
+  const onReqError = (e) => {
+    if (abortReason === 'timeout') return finish(Object.assign(new Error('TIMEOUT')), false);
+    finish(e, abortReason === 'user' || !!(e && e.abortedByUser));
+  };
+
+  if (useNet) {
+    try {
+      req = net.request({
+        method: 'POST',
+        url: 'https://' + pinfo.host + pinfo.path,
+        redirect: 'follow',
+      });
+    } catch (e) {
+      finish(e, false);
+      return;
+    }
+    req.setHeader('Content-Type', 'application/json');
+    req.setHeader('Authorization', 'Bearer ' + String(apiKey || ''));
+    req.setHeader('Accept', 'text/event-stream');
+    /* 不手动设 Content-Length：Chromium 的 net 会自己算，手动设会报
+     * net::ERR_INVALID_ARGUMENT。 */
+    req.on('response', onResponse);
+    req.on('error', onReqError);
+    currentReq = req;
+    /* ⚠️ 不要给 net 的 req 覆盖 destroy：Chromium 内部会调用它，覆盖后请求会坏。
+     * 把「点停」要做的事放 currentAbort，模块级的 abort() 会优先用它。 */
+    currentAbort = () => {
+      abortReason = 'user';
+      try { req.abort(); } catch (e) { /* 已经没了 */ }
+      onReqError(Object.assign(new Error('ABORT'), { abortedByUser: true }));
+    };
+    armNetIdle();
+    try {
+      req.write(payload);
+      req.end();
+    } catch (e) {
+      finish(e, false);
+    }
+    return;
+  }
+
+  req = https.request({
+    host: pinfo.host,
+    port: 443,
+    path: pinfo.path,
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer ' + String(apiKey || ''),
+      'Accept': 'text/event-stream',
+      'Content-Length': Buffer.byteLength(payload),
+    },
+  }, onResponse);
 
   currentReq = req;
+  currentAbort = null;
 
   req.setTimeout(IDLE_TIMEOUT, () => {
     try { req.destroy(new Error('TIMEOUT')); } catch (e) { /* 忽略 */ }
@@ -966,14 +1143,19 @@ function stream(opts) {
     finish(e, !!(e && e.abortedByUser));
   });
 
-  req.write(payload);
-  req.end();
+  try {
+    req.write(payload);
+    req.end();
+  } catch (e) {
+    finish(e, false);
+  }
 }
 
 module.exports = {
   MODELS, DEFAULT_MODEL, PERSONA,
-  model, setModel, persona, personaId, setPersona, personaList, PERSONAS, PERSONA_RULES,
-  getApiKey, saveApiKey, state, detectMood,
+  model, setModel, modelMeta, modelList, provider, keyForModel,
+  persona, personaId, setPersona, personaList, PERSONAS, PERSONA_RULES,
+  getApiKey, saveApiKey, getGptKey, saveGptKey, gptState, state, detectMood,
   parseMood, parseUse, parseTag, stripMoodTags, moodProtocol, systemPrompt,
   CORE_CONTRACT, STYLE_DEFAULTS,
   MOOD_NAMES, createMoodSplitter, setCatalog, getCatalog, TAG_RE,

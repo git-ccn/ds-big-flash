@@ -1,5 +1,5 @@
 /* ===========================================================================
- * 看图 —— 把一张本地图片 + 一个问题发给 DeepSeek，拿文字回来
+ * 看图 —— 把一张本地图片 + 一个问题发给当前服务商（DeepSeek / OpenAI），拿文字回来
  *
  * ## 为什么模型写死 deepseek-flash，不跟老大选的那个走
  *
@@ -46,8 +46,9 @@
 const fs = require('fs');
 const path = require('path');
 const https = require('https');
+const providersLib = require('./providers');
 
-const HOST = 'api.deepseek.com';
+/* DeepSeek 只有 flash 看得见图片；GPT 用选中的那个模型（gpt-4o / mini 都支持图片）。 */
 const VISION_MODEL = 'deepseek-flash';
 
 /* 单次回答的上限。实测出来的数，见文件头。 */
@@ -81,12 +82,60 @@ function extList() {
 }
 
 /* 一个 POST，非流式。返回 { status, text }；网络错误也给 status:0，不抛。 */
-function post(payload, key, timeoutMs) {
+function electronNet() {
+  try {
+    const e = require('electron');
+    return e && e.net;
+  } catch (err) { return null; }
+}
+
+function post(payload, key, timeoutMs, provider) {
+  const pinfo = providersLib.providerInfo(provider);
+  const net = electronNet();
+
+  /* OpenAI 走 Electron net：它遵守 Windows 系统代理；Node https 直连
+   * api.openai.com 在这台机器上会超时。DeepSeek 继续走 https 直连。 */
+  if (provider === 'openai' && net && typeof net.request === 'function') {
+    return new Promise((resolve) => {
+      let req;
+      try {
+        req = net.request({ method: 'POST', url: 'https://' + pinfo.host + pinfo.path, redirect: 'follow' });
+      } catch (e) {
+        return resolve({ status: 0, text: String((e && e.message) || e) });
+      }
+      req.setHeader('Authorization', 'Bearer ' + key);
+      req.setHeader('Content-Type', 'application/json');
+      req.setHeader('Accept', 'application/json');
+
+      let done = false;
+      const fin = (v) => { if (!done) { done = true; clearTimeout(timer); resolve(v); } };
+      const timer = setTimeout(() => {
+        if (done) return;
+        try { req.abort(); } catch (e) { /* 已经没了 */ }
+        fin({ status: 0, text: 'TIMEOUT' });
+      }, timeoutMs);
+
+      req.on('response', (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(Buffer.from(c)));
+        res.on('end', () => fin({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }));
+        res.on('error', (e) => fin({ status: res.statusCode, text: String((e && e.message) || e) }));
+      });
+      req.on('error', (e) => fin({ status: 0, text: String((e && e.message) || e) }));
+      try {
+        req.write(JSON.stringify(payload));
+        req.end();
+      } catch (e) {
+        fin({ status: 0, text: String((e && e.message) || e) });
+      }
+    });
+  }
+
   return new Promise((resolve) => {
     const body = Buffer.from(JSON.stringify(payload), 'utf8');
     const req = https.request({
-      host: HOST,
-      path: '/chat/completions',
+      host: pinfo.host,
+      path: pinfo.path,
       method: 'POST',
       headers: {
         Authorization: 'Bearer ' + key,
@@ -107,7 +156,8 @@ function post(payload, key, timeoutMs) {
 
 /* 把上游的报错翻成人话。这里**不改写事实**：接口到底说了什么，原话带上。
  * 402 单独拎出来 —— 那是唯一一种「真的没钱」，跟 800 那个上限不是一回事。 */
-function explain(status, raw) {
+function explain(status, raw, provider) {
+  const pinfo = providersLib.providerInfo(provider);
   let msg = '';
   try {
     const j = JSON.parse(raw);
@@ -115,8 +165,13 @@ function explain(status, raw) {
   } catch (e) { msg = String(raw || '').slice(0, 200); }
 
   if (status === 401 || status === 403) return { ok: false, text: '看图时 key 被拒了（' + status + '）：' + (msg || '检查一下 API key') };
-  if (status === 402) return { ok: false, text: '看图时 DeepSeek 说账户余额不足（402）——这个才是真没钱，去平台充一下。原话：' + (msg || '(没给原因)') };
-  if (status === 429) return { ok: false, text: '看图时被限流了（429），过一会儿再试。' };
+  if (status === 402) return { ok: false, text: '看图时 ' + pinfo.label + ' 说账户余额不足（402）——这个才是真没钱，去平台充一下。原话：' + (msg || '(没给原因)') };
+  if (status === 429) {
+    if (/insufficient_quota|no credits|credit_balance|quota|billing/i.test(msg)) {
+      return { ok: false, text: '看图时 ' + pinfo.label + ' 说账户没有可用额度（429）：' + (msg || '去平台充值') };
+    }
+    return { ok: false, text: '看图时被限流了（429），过一会儿再试。' };
+  }
   if (status === 400) {
     if (/unsupported image/i.test(msg)) return { ok: false, text: '上游说这张图它读不了（' + msg + '）。换个 png/jpg 再试。' };
     return { ok: false, text: '上游拒了这次看图请求（400）：' + (msg || raw.slice(0, 200)) };
@@ -140,6 +195,17 @@ async function ask(opts) {
   const o = opts || {};
   const key = String(o.key || '').trim();
   if (!key) return { ok: false, text: '没有 API key，看不了图。' };
+
+  /* provider 可以由调用方指定；不指定就按传入的模型判断。
+   * DeepSeek 看图固定 flash（v4-pro 明确不支持图片）；GPT 用选中的型号。 */
+  const requestedMeta = providersLib.modelMeta(
+    o.model || (o.provider === 'openai' ? 'gpt-4o-mini' : providersLib.DEFAULT_MODEL)
+  );
+  const provider = o.provider === 'openai' || o.provider === 'deepseek'
+    ? o.provider : requestedMeta.provider;
+  const model = provider === 'openai'
+    ? (requestedMeta.provider === 'openai' ? requestedMeta.id : 'gpt-4o-mini')
+    : VISION_MODEL;
 
   let buf = Buffer.isBuffer(o.image) ? o.image : null;
   let mime = 'image/png';
@@ -189,13 +255,13 @@ async function ask(opts) {
   /* 发一次；成功与否都归一成同一种形状，方便上面判断要不要重试。 */
   async function once(maxTokens) {
     const r = await send({
-      model: VISION_MODEL,
+      model: model,
       stream: false,
       max_tokens: maxTokens,
       messages,
-    }, key, timeoutMs);
+    }, key, timeoutMs, provider);
 
-    if (r.status !== 200) return { fail: explain(r.status, r.text) };
+    if (r.status !== 200) return { fail: explain(r.status, r.text, provider) };
 
     let j;
     try {
@@ -231,7 +297,7 @@ async function ask(opts) {
       : '模型这次什么也没说';
     return { ok: false, text: '看图没拿到结果：' + why + '。' };
   }
-  return { ok: true, text: out.answer, bytes: buf.length, model: VISION_MODEL };
+  return { ok: true, text: out.answer, bytes: buf.length, model: model };
 }
 
 module.exports = {

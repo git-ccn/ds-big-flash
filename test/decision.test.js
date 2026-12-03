@@ -117,7 +117,9 @@ const empty = dsai.systemPrompt({ active: false, workspace: '' });
   ok('search_files 描述里教了按正则搜', /正则/.test(desc('search_files')));
   ok('read_file 描述里教了 offset/limit', /offset/.test(desc('read_file')) && /limit/.test(desc('read_file')));
   ok('edit_file 描述里叫住她别整份重写', /不要用 write_file 把整个文件重写一遍/.test(desc('edit_file')));
-  ok('write_file 描述里写了「她给的」交付规则', /她给的/.test(desc('write_file')));
+  ok('write_file 描述里写了工作文件夹交付规则',
+    /工作文件夹/.test(desc('write_file')) && /子目录/.test(desc('write_file')) &&
+    !/她给的/.test(desc('write_file')));
   ok('run_command 描述里写了 cwd', /cwd/.test(desc('run_command')));
   ok('run_command 描述里写了删除也走它', /要删东西也用它/.test(desc('run_command')));
   ok('screenshot 描述里写了截完直接看', /截完直接看/.test(desc('screenshot')));

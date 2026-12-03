@@ -92,6 +92,7 @@ function makeGateway(catalog, opts) {
       if (o.discover) return o.discover(need, discoverOpts);
       return { ok: false, candidates: [], searched: [], error: '测试里不联网' };
     },
+    envValue: o.envValue,
     startClient: async (entry) => {
       state.started.push(entry.id);
       return {
@@ -212,6 +213,12 @@ const chooses = (id) => ({ ask: async () => ({ kind: 'selected', selected: [id] 
     ok('缺 key → 不启动，告诉去配', !noKey.ok && /FAKE_VIDEO_KEY/.test(noKey.text) &&
       state.started.length === 0, noKey.text);
     ok('只这次缺 key 不写目录', !cat.get('web-video-mcp'));
+
+    const keyGw = makeGateway(cat, {
+      envValue: (n) => (n === 'FAKE_VIDEO_KEY' ? 'stored-gpt-key' : ''),
+    });
+    ok('envValue 提供的 key 也算已配置', keyGw.gw._missingRequires(WEB_VIDEO).length === 0,
+      JSON.stringify(keyGw.gw._missingRequires(WEB_VIDEO)));
 
     process.env.FAKE_VIDEO_KEY = 'test-key';
     const once = await gw.install('web-video-mcp', chooses('o1'));

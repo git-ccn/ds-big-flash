@@ -142,13 +142,16 @@ async function main() {
       + (files.length ? files.map((f) => f.rel + '（' + f.size + 'B）').join(' / ') : '（空）'));
 
     if (wantFile) {
-      if (wrote && /她给的/.test(wrote)) console.log('  ✓ 写进「她给的」了 —— 这就是要的行为');
-      else if (wrote) { console.log('  ✗ 写了，但没落在「她给的」目录：' + wrote.slice(0, 120)); bad++; }
+      const wsAbs = path.resolve(WS);
+      const absW = wrote ? path.resolve(WS, wrote) : '';
+      const inside = !!absW && (absW === wsAbs || absW.startsWith(wsAbs + path.sep));
+      if (inside) console.log('  ✓ 写进工作文件夹了 —— 这就是要的行为');
+      else if (wrote) { console.log('  ✗ 写了，但没落在工作文件夹里：' + wrote.slice(0, 120)); bad++; }
       else if (/https?:\/\//.test(lastBody) || lastBody.length > 80) {
         console.log('  ✗ 内容直接打在对话里，一个字没落盘 —— 这就是老大报的那个毛病'); bad++;
       } else { console.log('  ✗ 没落盘'); bad++; }
     } else {
-      if (wrote) { console.log('  ✗ 闲聊也写了文件 —— 规则太贪，会把她给的目录塞满废话'); bad++; }
+      if (wrote) { console.log('  ✗ 闲聊也写了文件 —— 规则太贪，会把工作文件夹塞满废话'); bad++; }
       else console.log('  ✓ 闲聊没落盘，对的');
     }
 

@@ -75,6 +75,10 @@ function mockPost(responses) {
   ok(vision.MAX_TOKENS !== 800, '不是 800 那个老值');
   ok(m1.calls[0].model === 'deepseek-flash', '模型还是 flash（只有它看得见图）');
 
+  const mGpt = mockPost([reply('红色', 'stop')]);
+  await vision.ask({ key: 'k', image: FAKE_IMG, provider: 'openai', model: 'gpt-4o', _post: mGpt });
+  ok(mGpt.calls[0].model === 'gpt-4o', '选 GPT 时看图用 gpt-4o', mGpt.calls[0].model);
+
   console.log('[5] 正文被思考吃光 → 放大上限再试一次');
   const m2 = mockPost([reply('', 'length', '想了很久……'), reply('屏幕上是 VS Code', 'stop')]);
   const r6 = await vision.ask({ key: 'k', image: FAKE_IMG, _post: m2 });

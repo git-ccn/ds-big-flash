@@ -209,9 +209,9 @@
   }
   .field input:focus { border-color: rgba(63, 107, 240, 0.85); }
 
-  .models { display: flex; gap: 8px; }
+  .models { display: flex; flex-wrap: wrap; gap: 8px; }
   .model {
-    flex: 1;
+    flex: 1 1 calc(50% - 4px);
     padding: 8px 10px;
     border-radius: 9px;
     border: 1px solid rgba(255, 255, 255, 0.08);
@@ -269,12 +269,16 @@
     <label for="keyInput">DeepSeek API Key</label>
     <input id="keyInput" type="password" placeholder="sk-…（粘贴后点保存）" autocomplete="off" spellcheck="false">
   </div>
+  <div class="field">
+    <label for="gptKeyInput">GPT / OpenAI API Key</label>
+    <input id="gptKeyInput" type="password" placeholder="sk-…（右键 → GPT key… 也能填）" autocomplete="off" spellcheck="false">
+  </div>
   <div class="hint" id="hint"></div>
 
-  <p>Key 只存在这台电脑的 <b id="wherePath">userData</b> 目录里，用系统加密（Windows 走 DPAPI）保存，不写进 config.json，页面上也读不到。留空保存 = 删掉。</p>
+  <p>两把 key 分开存，只存在这台电脑的 <b id="wherePath">userData</b> 目录里，用系统加密（Windows 走 DPAPI）保存，不写进 config.json，页面上也读不到。留空保存 = 删掉对应那把。</p>
 
   <div class="field">
-    <label>模型</label>
+    <label>模型（选 GPT 就走 OpenAI，选 DeepSeek 就走 DeepSeek）</label>
     <div class="models">
       <div class="model" data-model="deepseek-flash">
         <b>deepseek-flash</b>
@@ -284,11 +288,20 @@
         <b>deepseek-v4-pro</b>
         <span>更聪明、贵一些</span>
       </div>
+      <div class="model" data-model="gpt-4o-mini">
+        <b>gpt-4o-mini</b>
+        <span>GPT 快模型 · 便宜</span>
+      </div>
+      <div class="model" data-model="gpt-4o">
+        <b>gpt-4o</b>
+        <span>GPT 旗舰 · 更稳</span>
+      </div>
     </div>
   </div>
 
   <div class="actions">
-    <button id="btnSaveKey" class="primary">保存 Key</button>
+    <button id="btnSaveKey" class="primary">保存 DeepSeek Key</button>
+    <button id="btnSaveGptKey" class="primary">保存 GPT Key</button>
     <button id="btnClearChat">清空对话</button>
   </div>
   <div class="actions">
@@ -306,7 +319,7 @@
   const setup = $('setup');
   const hint = $('hint');
 
-  let st = { hasKey: false, model: 'deepseek-flash', keySource: 'none' };
+  let st = { hasKey: false, model: 'deepseek-flash', provider: 'deepseek', providerLabel: 'DeepSeek', keySource: 'none' };
   let busy = false;        // 她的话不在这个窗口渲染，所以没有「当前气泡」这回事
 
   /* -------------------------------------------------------------- 小工具 */
@@ -361,22 +374,24 @@
   /* ------------------------------------------------------------ 状态渲染 */
   function renderState() {
     const b = $('keyState');
+    const who = st.providerLabel || (st.provider === 'openai' ? 'GPT / OpenAI' : 'DeepSeek');
+    const env = st.keyEnv || (st.provider === 'openai' ? 'OPENAI_API_KEY' : 'DEEPSEEK_API_KEY');
     if (st.keySource === 'env') {
-      b.textContent = '已配置 · 来自环境变量 DEEPSEEK_API_KEY（优先级最高）';
+      b.textContent = '已配置 · 来自环境变量 ' + env + '（优先级最高）';
       b.className = 'badge ok';
     } else if (st.keySource === 'file') {
-      b.textContent = st.encrypted
-        ? '已配置 · 本机加密保存（DPAPI，只有这个 Windows 账户能解开）'
-        : '已配置 · 本机保存（系统不支持加密，已降级为 base64，注意别泄露这个文件）';
+      b.textContent = who + ' · ' + (st.encrypted
+        ? '本机加密保存（DPAPI，只有这个 Windows 账户能解开）'
+        : '本机保存（系统不支持加密，已降级为 base64，注意别泄露这个文件）');
       b.className = 'badge ' + (st.encrypted ? 'ok' : 'warn');
     } else if (st.keySource === 'broken') {
-      b.textContent = '本地存着 key 但解不开（换了电脑或 Windows 账户？）请重新填一次';
+      b.textContent = who + ' 的 key 本地存着但解不开（换了电脑或 Windows 账户？）请重新填一次';
       b.className = 'badge warn';
     } else {
-      b.textContent = '还没配置 API Key';
+      b.textContent = '还没配置 ' + who + ' 的 API Key';
       b.className = 'badge bad';
     }
-    $('modelTag').textContent = st.model === 'deepseek-v4-pro' ? 'pro' : 'flash';
+    $('modelTag').textContent = st.model || 'deepseek-flash';
     if (st.dataDir) $('wherePath').textContent = st.dataDir;
     document.querySelectorAll('.model').forEach((el) => {
       el.classList.toggle('on', el.dataset.model === st.model);
@@ -394,7 +409,9 @@
     setup.classList.remove('hidden');
     hint.textContent = msg || '';
     refreshState().then(() => {
-      if (st.keySource !== 'env') setTimeout(() => $('keyInput').focus(), 30);
+      if (st.keySource === 'env') return;
+      const id = st.provider === 'openai' ? 'gptKeyInput' : 'keyInput';
+      setTimeout(() => $(id).focus(), 30);
     });
   }
   function closeSetup() {
@@ -416,9 +433,27 @@
       return;
     }
     hint.textContent = k
-      ? (r.storage === 'dpapi' ? '已加密保存' : '已保存（未加密）')
-      : '已清空';
-    if (st.hasKey) {
+      ? 'DeepSeek key ' + (r.storage === 'dpapi' ? '已加密保存' : '已保存（未加密）')
+      : 'DeepSeek key 已清空';
+    if (st.provider === 'deepseek' && st.hasKey) {
+      welcome();
+      setTimeout(closeSetup, 500);
+    }
+  };
+
+  $('btnSaveGptKey').onclick = async () => {
+    const k = $('gptKeyInput').value.trim();
+    const r = await window.dsChat.setGptKey(k);
+    $('gptKeyInput').value = '';
+    await refreshState();
+    if (!r || !r.ok) {
+      hint.textContent = '保存失败，看控制台日志';
+      return;
+    }
+    hint.textContent = k
+      ? 'GPT key ' + (r.storage === 'dpapi' ? '已加密保存' : '已保存（未加密）')
+      : 'GPT key 已清空';
+    if (st.provider === 'openai' && st.hasKey) {
       welcome();
       setTimeout(closeSetup, 500);
     }
@@ -434,7 +469,14 @@
     el.onclick = async () => {
       await window.dsChat.setModel(el.dataset.model);
       await refreshState();
-      hint.textContent = '已切到 ' + st.model;
+      hint.textContent = '已切到 ' + st.model + (st.hasKey ? '' : '；还没填 ' + (st.providerLabel || '这个服务商') + ' 的 key');
+      if (!st.hasKey) {
+        const id = st.provider === 'openai' ? 'gptKeyInput' : 'keyInput';
+        setTimeout(() => $(id).focus(), 30);
+      } else {
+        welcome();
+        setTimeout(closeSetup, 500);
+      }
     };
   });
 
@@ -453,7 +495,7 @@
         : '她还在忙这一轮，等她说完了再发';
       return;
     }
-    if (!st.hasKey) { openSetup('先填一个 API Key 才能聊天。'); return; }
+    if (!st.hasKey) { openSetup('先填一个 ' + (st.providerLabel || 'API') + ' 的 Key 才能聊天。'); return; }
 
     addMsg('me', text);
     input.value = '';

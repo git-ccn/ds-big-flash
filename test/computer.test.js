@@ -131,19 +131,20 @@ function ok(name, cond, extra) {
   {
     fs.rmSync(TMP, { recursive: true, force: true });
     fs.mkdirSync(path.join(TMP, 'appdata'), { recursive: true });
-    fs.writeFileSync(path.join(TMP, 'src.png'), Buffer.from([1, 2, 3, 4]));
+    fs.mkdirSync(path.join(TMP, 'in'), { recursive: true });
+    fs.writeFileSync(path.join(TMP, 'in', 'src.png'), Buffer.from([1, 2, 3, 4]));
     fs.writeFileSync(path.join(TMP, 'appdata', 'secret.png'), 'x');
     tools.setWorkspace(TMP);
 
-    const r1 = await tools.call('copy_file', JSON.stringify({ from: 'src.png' }), {});
-    ok('复制到默认「她给的」', r1.ok && /她给的[/\\]src\.png/.test(r1.text), r1.text);
-    ok('文件真的在', fs.existsSync(path.join(TMP, '她给的', 'src.png')));
+    const r1 = await tools.call('copy_file', JSON.stringify({ from: 'in/src.png' }), {});
+    ok('复制到工作区根目录', r1.ok && /src\.png/.test(r1.text) && !/她给的/.test(r1.text), r1.text);
+    ok('文件真的在根目录', fs.existsSync(path.join(TMP, 'src.png')));
 
-    const r2 = await tools.call('copy_file', JSON.stringify({ from: 'src.png' }), {});
+    const r2 = await tools.call('copy_file', JSON.stringify({ from: 'in/src.png' }), {});
     ok('同名不覆盖，自动加 -2', r2.ok && /src-2\.png/.test(r2.text), r2.text);
-    ok('两张都在', fs.existsSync(path.join(TMP, '她给的', 'src.png')) && fs.existsSync(path.join(TMP, '她给的', 'src-2.png')));
+    ok('两张都在根目录', fs.existsSync(path.join(TMP, 'src.png')) && fs.existsSync(path.join(TMP, 'src-2.png')));
 
-    const outside = await tools.call('copy_file', JSON.stringify({ from: 'src.png', to: 'D:/outside/x.png' }), {});
+    const outside = await tools.call('copy_file', JSON.stringify({ from: 'in/src.png', to: 'D:/outside/x.png' }), {});
     ok('目标出工作区 → 拒', !outside.ok, outside.text);
 
     const deny = await tools.call('copy_file', JSON.stringify({ from: 'appdata/secret.png' }), {});

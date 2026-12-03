@@ -69,7 +69,7 @@ const LOOK = tools.byName('look_at_image').description;
   ok('screenshot 说明里截失败要如实说', /截失败/.test(SHOT) && /如实说/.test(SHOT), SHOT.slice(0, 120));
   ok('look_at_image 说明里写了「老大发不了图片」', /老大发不了图片/.test(LOOK), LOOK.slice(0, 120));
   ok('look_at_image 说明里只允许要文件路径', /文件路径/.test(LOOK), LOOK.slice(0, 120));
-  ok('look_at_image 说明里写了图会发到 DeepSeek', /发到 DeepSeek/.test(LOOK), LOOK.slice(0, 120));
+  ok('look_at_image 说明里写了图会发到当前服务商', /发到当前选的服务商/.test(LOOK), LOOK.slice(0, 120));
   ok('look_at_image 说明里认不出来就说认不出来', /认不出来就说认不出来/.test(LOOK), LOOK.slice(0, 120));
   ok('这些工具细节不再占 system 的篇幅', !/look_at_image|screenshot/.test(P), P.slice(-200));
 }

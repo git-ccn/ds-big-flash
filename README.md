@@ -5,7 +5,7 @@
 
 > 渲染层 100% 复用 `鼠控版网页/`（放在本目录下；也认兄弟目录 `../鼠控版网页/`），一行没重写。
 > 这一层只负责「窗口」：透明、置顶、拖动、穿透、右键菜单、托盘。
-> 另附一套**可选的** DeepSeek 对话（`Ctrl+Alt+K`），不填 key 就完全不联网。
+> 另附一套**可选的** DeepSeek / GPT 对话（`Ctrl+Alt+K`），不填 key 就完全不联网。
 
 ---
 
@@ -50,9 +50,9 @@ npm start
 | **左键拖角色** | 拖着整个窗口走（网页版是拖模型，桌面版是拖窗口） |
 | **单击角色** | 触发作者绑定的点击动作（点菜 / 画笔 / 喷水），同时唤出**脚边输入条** |
 | **滚轮** | 整体缩放窗口（以脚底为中心，不会飘走） |
-| **右键** | 只放常用开关：和她说话 / DeepSeek key / 穿透 / 置顶 / 语音 / 人格 / 大小 / 工作文件夹 / 审批 / 退出 |
+| **右键** | 只放常用开关：和她说话 / DeepSeek key / GPT key / 模型 / 穿透 / 置顶 / 语音 / 人格 / 大小 / 工作文件夹 / 审批 / 退出 |
 | **托盘左键** | 显示 / 隐藏 |
-| **托盘右键** | 完整菜单：右键那一整套，再加 DeepSeek key / 设置·对话历史（大设置窗）/ 清空表情 / 复位视图 / 按键表 / 面板 / 素材文件夹 / 关于 |
+| **托盘右键** | 完整菜单：右键那一整套，再加 DeepSeek key / GPT key / 模型 / 设置·对话历史（大设置窗）/ 清空表情 / 复位视图 / 按键表 / 面板 / 素材文件夹 / 关于 |
 | **Ctrl+Alt+K** | 唤出脚边输入条，跟她说句话（见第三节） |
 | **鼠标移到空白处** | 自动穿透，点到的是桌面上的东西 |
 
@@ -204,13 +204,30 @@ npm start
 ### 3.2 Key 填在哪（第一次必看）
 
 1. 右键 → **DeepSeek key…**（托盘里也有同名一项）→ 屏幕中间弹出一张小卡片
-2. 输入框里粘贴 `sk-...` → 按 Enter 或点 **保存**，存完卡片自己收起来，下一句话就生效
+2. 输入框里粘贴 `sk-...` → 按 Enter 或点 **保存**，存完提示「已保存」，按 Esc 或 **关闭** 收起；下一句话就生效
 3. 卡片顶上那行写着现在用的是哪一把，形如 `sk-813…1722 · DPAPI 加密`；要换就直接填新的覆盖
 
-> 不用再走「设置窗 → ⚙ → 保存 Key」那条老路：现在固定就 DeepSeek 一个模型，
-> 填 key 这件事单独一张卡片更省事。切模型 / 清上下文还在托盘的大设置窗里。
+同一张卡片下半部分还有 **GPT / OpenAI key**：右键 → **GPT key…** 会直接把光标放到那一栏。两把 key 分开存，选哪个模型就用对应那把；`OPENAI_API_KEY` 也自动给需要它的 MCP 能力（在线发现装进来的图像/视频服务）用。环境变量优先于本地保存。
 
-Key 从哪来：<https://platform.deepseek.com> → API keys → 创建一个。
+> 不用再走「设置窗 → ⚙ → 保存 Key」那条老路：
+> 填 key 这件事单独一张卡片更省事。清上下文还在托盘的大设置窗里。
+
+**DeepSeek / GPT 怎么切**
+
+右键或托盘 → **模型**，选一个：
+
+| 模型 | 服务商 | 说明 |
+| --- | --- | --- |
+| `deepseek-flash` | DeepSeek | 快、便宜，默认 |
+| `deepseek-v4-pro` | DeepSeek | 更聪明、贵一些；**看图仍走 flash**（v4-pro 不支持图片） |
+| `gpt-4o-mini` | GPT / OpenAI | GPT 快模型、便宜 |
+| `gpt-4o` | GPT / OpenAI | GPT 旗舰、更稳 |
+
+主对话、工具循环、记忆压缩、主动搭话、看图都跟着当前模型走。切到还没填 key 的服务商时，key 卡片会自动翻到对应那一栏。
+
+> GPT 请求走 Electron 的 `net`（遵守 Windows 系统代理），DeepSeek 走直连。如果 GPT 返回 `429 insufficient_quota` / `no credits remaining`，是 OpenAI 账户没额度了，去 <https://platform.openai.com/settings/organization/billing/> 充值；不是 key 填错。
+
+Key 从哪来：DeepSeek 用 <https://platform.deepseek.com> → API keys；GPT 用 <https://platform.openai.com> → API keys。
 
 **它存在哪 / 安不安全**
 
@@ -220,8 +237,9 @@ Key 从哪来：<https://platform.deepseek.com> → API keys → 创建一个。
 | 加密 | Windows 上走 DPAPI，只有当前 Windows 账户能解开；换电脑 / 换账户就读不出来，得重填 |
 | 降级 | 系统不支持加密时存 base64 明文，徽章会标黄提醒 |
 | 不会 | 不写进 `config.json`，也不进页面 DOM —— 渲染层拿不到，开 devtools 也抄不到 |
-| 清空 | key 卡片里点 **清除**：第一下只亮红字，第二下才真删；或者直接删这个文件 |
-| 优先级 | 环境变量 `DEEPSEEK_API_KEY` > 本地保存（开发时 export 一下就能覆盖，不用删文件） |
+| 清空 | key 卡片里点对应栏的 **清除**：第一下只亮红字，第二下才真删；或者直接删这个文件 |
+| 两把钥匙 | DeepSeek 和 GPT 分开存、互不覆盖；清掉一把不会动另一把 |
+| 优先级 | 环境变量 `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` > 本地保存（开发时 export 一下就能覆盖，不用删文件） |
 
 ### 3.3 能做什么
 
@@ -234,7 +252,7 @@ Key 从哪来：<https://platform.deepseek.com> → API keys → 创建一个。
 - ✅ **行头是情绪的一部分，不是点单**：开心了自己配心跳贴纸、得意了架墨镜 —— 一个表情 + 一两件配饰成套出来，比她光换一张脸有意思。代价是按这个语义做不到「一直戴着墨镜聊天」，老大选的
 - ✅ **不再拿关键词猜她说了什么**：写了才动，没写就什么都不动 —— 少一次猜测，就少一次「她说难过、脸上还在笑」
 - ✅ **能看你的屏幕、也能看图片**：`screenshot` 截屏（可以截完直接认）、`look_at_image` 认图（见 3.7）
-- ✅ 模型可切：`deepseek-flash`（默认，快而便宜）/ `deepseek-v4-pro`（更聪明、也贵一些）
+- ✅ 模型可切：`deepseek-flash`（默认，快而便宜）/ `deepseek-v4-pro`（更聪明、也贵一些）/ `gpt-4o-mini` / `gpt-4o`（GPT / OpenAI）
 
 **这一套能自己验，不联网、不花 key**：
 
@@ -426,9 +444,9 @@ node launch.js --pose-probe
 
 ##### 说话前瞥一眼屏幕（`proactiveLook`，**默认关**）
 
-这一档让她开口前先**看一眼屏幕**：截一张屏 → `deepseek-flash` 认一下 → 把「他在干嘛」
-塞进那句话。于是她说的是「那个报错框还开着呢」，而不是「你还在忙吗」。
-代价是比纯想词多一次视觉调用（实测多 3~6 秒，一次 flash 请求的钱）。
+这一档让她开口前先**看一眼屏幕**：截一张屏 → 当前选的服务商认一下（DeepSeek 走 flash，
+GPT 走选中的型号）→ 把「他在干嘛」塞进那句话。于是她说的是「那个报错框还开着呢」，
+而不是「你还在忙吗」。代价是比纯想词多一次视觉调用（实测多 3~6 秒，一次看图请求的钱）。
 
 几条边界，缺一条就不该开这个开关：
 
@@ -572,11 +590,11 @@ npm run peek-doctor
 | `write_file` | 写 / 覆盖 / **追加**（`append:true`）文本文件 | **覆盖已存在的文件要问**；新建和追加不问 |
 | `edit_file` | 把文件里的一小段原文**精确**换成另一段（自动兼容 CRLF） | 不问（比整份覆盖安全；覆盖仍要问） |
 | `screenshot` | 截一张屏幕（带 `question` 就截完直接认） | 只读，不问 |
-| `look_at_image` | 看一张本地图片（png / jpg / jpeg / gif / webp） | 只读，不问（**图会发到 DeepSeek**） |
+| `look_at_image` | 看一张本地图片（png / jpg / jpeg / gif / webp） | 只读，不问（**图会发到当前选的服务商**） |
 | `remember` | 写进长期记忆（跨重启保留，最多 12 条） | 只读，不问 |
 | `ask_user` | 动手前列 2~6 个方案让老大选（输入条回数字即可），选完她继续同一次运行 | 不弹审批；问完等回话 |
 | `computer` | 操作电脑：列/切窗口、启动软件、看控件树、按名字点控件、填字、鼠标键盘（默认关，右键开关） | 开关打开后**全自动** |
-| `copy_file` | 把图 / 文件复制到工作文件夹「她给的」，同名自动加 `-2` | 只写工作区，不问 |
+| `copy_file` | 把图 / 文件复制到工作文件夹根目录，同名自动加 `-2` | 只写工作区，不问 |
 | `read_document` | 读 PDF（文字版）/ docx / pptx / xlsx；扫描版会明确说「抽不出文字」 | 只读，不问 |
 | `find_capability` | 查能力目录（内置 + 已批准 MCP）；本地没覆盖时**联网找 2~4 个候选**（标「未验证」，带来源/包名/key 名） | 只读，会上网搜 |
 | `install_capability` | 安装 `find_capability` 返回的候选 / 已批准但没挂载的 MCP | **必须你确认：只这次 / 以后都用 / 不装** |
@@ -604,7 +622,7 @@ npm run peek-doctor
   - 1 只这次：这一轮挂载，结束自动卸，**不写文件**；
   - 2 以后都用：**程序**写进 `%APPDATA%\ds-whale-desktop\capabilities.local.json`，重启后仍在目录里；
   - 3 不装：不启动、不写文件。
-- 需要 API key 的候选：先检查主进程环境变量。缺了就告诉你变量名和获取地址，**不会**把主进程里的其它 key 传给子进程；配置后重启再装。key 的值从不进模型上下文。
+- 需要 API key 的候选：先检查主进程环境变量；`OPENAI_API_KEY` 也认 key 小窗里单独保存的 GPT key。缺了就告诉你变量名和获取地址，**不会**把主进程里的其它 key 传给子进程。key 的值从不进模型上下文。
 - 兜底：`propose_capability` 手写提议（也必须固定版本，不能 `latest`，command 只能是 `npx` / `uvx`，args 里必须出现 `包名@版本`）。
 - `describe_capability` 按需挂载 MCP，返回工具和参数 schema；`capability_call` 调用。
 - **MCP 工具不进 `tools` 数组**：装/卸只动网关后端，system + tools 前缀缓存不失效；目录和 schema 只出现在对话尾巴。
@@ -627,7 +645,7 @@ npm run peek-doctor
 - 看窗口里的控件（Windows UI Automation），按名字点按钮、给输入框填值；
 - 用剪贴板输入中文（不会因为输入法/编码变成乱码），按快捷键（`ctrl+l`、`alt+tab`、`enter`…）；
 - UIA 覆盖不到时，用鼠标坐标点击 / 拖动 / 滚动（先 `screenshot` 看一眼，再点）；
-- 用 `find_files` 的 `newest:true` 找刚下载 / 刚生成的文件，再用 `copy_file` 复制进工作文件夹的「她给的」。
+- 用 `find_files` 的 `newest:true` 找刚下载 / 刚生成的文件，再用 `copy_file` 复制进工作文件夹（默认根目录，可用 `to` 指定子目录）。
 
 所以「用豆包生图」只是其中一个例子：打开豆包 → 聚焦输入框 → 粘贴提示词 → 回车 → 等出图 → 点下载 → `find_files newest:true` 找到新文件 → `copy_file` 到工作区。换成任何软件或网页，都是同一套动作。
 
@@ -1036,9 +1054,9 @@ node test/promise-nudge.test.js     # 37 项
 - `main.js` —— 注入 `grab()`。多屏按 `display_id` 配对（`sources` 的顺序**不保证**和
   `getAllDisplays()` 一致），宽度超 1600 先缩再存 —— 4K 原图传给上游是白占带宽，
   服务端反正会缩到 800×800 那一档。
-- `agent/vision.js` —— 图 + 问题发到 `api.deepseek.com`，拿文字回来。
+- `agent/vision.js` —— 图 + 问题发到当前服务商（DeepSeek / OpenAI），拿文字回来。
 
-**看图只能用 `deepseek-flash`**，这条是实测出来的，不是照文档抄的。同一张纯红图问
+**DeepSeek 看图只能用 `deepseek-flash`**，这条是实测出来的，不是照文档抄的。同一张纯红图问
 「什么颜色」：
 
 ```
@@ -1046,13 +1064,14 @@ deepseek-flash     → 「红色」    ✓   reasoning 里在分析颜色
 deepseek-v4-pro    → 「无法确定」 ×   reasoning 里写着 image unsupported
 ```
 蓝图问同一句，flash 答「蓝色」。所以 `GET /models` 里那两个模型**只有 flash 吃得进图**。
-你选了 `deepseek-v4-pro` 时，文字走 pro、看图走 flash —— 写死在 `agent/vision.js` 里，
-不跟你的选择走。否则就是让她对着一张看不见的图编答案。
+你选了 `deepseek-v4-pro` 时，文字走 pro、看图仍走 flash —— 写死在 `agent/vision.js` 里，
+不跟 DeepSeek 内部的选择走。否则就是让她对着一张看不见的图编答案。
+选 GPT 时则用你选的 `gpt-4o` / `gpt-4o-mini` 看图。
 
 > 网上有文章说新开了 `deepseek-v4-flash-vision-exp` 这个视觉模型。**这个名字在 `/models`
 > 里不存在**，传上去会被服务端映射回 `deepseek-flash`。别照抄博客。
 
-⚠️ **图片是发到 DeepSeek 那边识别的，不是本地 OCR**。屏幕上有密码、私信、还没发的稿子，
+⚠️ **图片是发到当前选的服务商那边识别的，不是本地 OCR**。屏幕上有密码、私信、还没发的稿子，
 她截图看的时候那些像素就出去了。这句话也写进了她的提示词里 —— 你问她「图传给谁了」，
 她该答得出来，而不是说成本地看的。
 
@@ -1698,7 +1717,7 @@ npm run voice-breeze
 │  ├─ stream-acc.js    流式 tool_calls 分片拼接（最容易静悄悄坏的一环）
 │  ├─ probe.js         自检：假模型 + 真工具（npm run agent-probe，2.6 秒）
 │  ├─ shot.js          截图：存哪 / 撞名加序号 / 只留最近 8 张（纯文件逻辑）
-│  ├─ vision.js        看图：图 + 问题 → deepseek-flash → 文字（写死 flash，理由见 3.7）
+│  ├─ vision.js        看图：图 + 问题 → 当前服务商（DeepSeek 固定 flash）→ 文字（理由见 3.7）
 │  └─ live.js          真机自检：连真 API 验 tool_calls（npm run agent-live）
 ├─ test/
 │  ├─ mood-splitter.test.js  标记分片器单测（npm test，不联网）

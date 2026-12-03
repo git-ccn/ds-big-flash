@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
-<title>DeepSeek API Key</title>
+<title>API Keys</title>
 <style>
   * { box-sizing: border-box; }
   html, body { margin: 0; padding: 0; height: 100%; background: transparent; overflow: hidden; }
@@ -21,8 +21,8 @@
     inset: 2px;
     display: flex;
     flex-direction: column;
-    gap: 9px;
-    padding: 15px 17px 13px;
+    gap: 7px;
+    padding: 14px 17px 12px;
     border-radius: 14px;
     background: #232a3c;
     box-shadow:
@@ -36,14 +36,14 @@
   #card.in { opacity: 1; transform: none; }
 
   #title { color: #eaecf4; font-size: 14px; font-weight: 600; letter-spacing: 0.2px; }
-  #title small { margin-left: 7px; color: #7b849c; font-size: 11.5px; font-weight: 400; letter-spacing: 0; }
+  #title small, #gpt-label small { margin-left: 7px; color: #7b849c; font-size: 11.5px; font-weight: 400; letter-spacing: 0; }
 
-  #state { color: #9aa3b8; font-size: 12px; min-height: 18px; }
-  #state.env { color: #ffcf8f; }
-  #state.bad { color: #ffb4b4; }
+  #state, #gpt-state { color: #9aa3b8; font-size: 12px; min-height: 18px; }
+  #state.env, #gpt-state.env { color: #ffcf8f; }
+  #state.bad, #gpt-state.bad { color: #ffb4b4; }
 
-  #row { display: flex; align-items: center; gap: 7px; }
-  #key {
+  #row, #gpt-row { display: flex; align-items: center; gap: 7px; }
+  #key, #gpt-key {
     flex: 1 1 auto;
     min-width: 0;
     height: 34px;
@@ -59,10 +59,10 @@
     caret-color: #8fa4ff;
     box-shadow: inset 0 0 0 1px rgba(140, 170, 255, 0.18);
   }
-  #key:focus { box-shadow: inset 0 0 0 1px rgba(140, 170, 255, 0.5); }
-  #key::placeholder { color: #6b7488; letter-spacing: 0; }
+  #key:focus, #gpt-key:focus { box-shadow: inset 0 0 0 1px rgba(140, 170, 255, 0.5); }
+  #key::placeholder, #gpt-key::placeholder { color: #6b7488; letter-spacing: 0; }
 
-  #eye {
+  #eye, #gpt-eye {
     flex: 0 0 auto;
     width: 48px;
     height: 34px;
@@ -76,12 +76,15 @@
     cursor: pointer;
     transition: background 0.12s;
   }
-  #eye:hover { background: rgba(140, 170, 255, 0.28); }
+  #eye:hover, #gpt-eye:hover { background: rgba(140, 170, 255, 0.28); }
 
-  #foot { display: flex; align-items: center; gap: 7px; margin-top: auto; }
-  #hint { flex: 1 1 auto; min-width: 0; color: #6f788d; font-size: 11.5px; line-height: 1.35; }
-  #hint.err { color: #ffb4b4; }
-  #hint.ok { color: #9fd8a8; }
+  #foot, #gpt-foot { display: flex; align-items: center; gap: 7px; }
+  #hint, #gpt-hint { flex: 1 1 auto; min-width: 0; color: #6f788d; font-size: 11.5px; line-height: 1.35; }
+  #hint.err, #gpt-hint.err { color: #ffb4b4; }
+  #hint.ok, #gpt-hint.ok { color: #9fd8a8; }
+
+  .sep { height: 1px; margin: 3px 0 1px; background: rgba(140, 170, 255, 0.14); }
+  #gpt-label { color: #eaecf4; font-size: 13px; font-weight: 600; letter-spacing: 0.2px; }
 
   .act {
     flex: 0 0 auto;
@@ -94,20 +97,22 @@
     cursor: pointer;
     transition: background 0.12s, color 0.12s;
   }
-  #save { background: rgba(140, 170, 255, 0.85); color: #151a26; font-weight: 600; }
-  #save:hover { background: #a8bcff; }
-  #save:disabled { opacity: 0.5; cursor: default; }
+  #save, #gpt-save { background: rgba(140, 170, 255, 0.85); color: #151a26; font-weight: 600; }
+  #save:hover, #gpt-save:hover { background: #a8bcff; }
+  #save:disabled, #gpt-save:disabled { opacity: 0.5; cursor: default; }
   #cancel { background: rgba(140, 170, 255, 0.14); color: #cfd8ff; }
   #cancel:hover { background: rgba(140, 170, 255, 0.28); }
-  #clear { background: transparent; color: #8b94a8; }
-  #clear:hover { color: #ffb4b4; }
-  #clear.armed { color: #ffb4b4; }
+  #clear, #gpt-clear { background: transparent; color: #8b94a8; }
+  #clear:hover, #gpt-clear:hover { color: #ffb4b4; }
+  #clear.armed, #gpt-clear.armed { color: #ffb4b4; }
 </style>
 </head>
 <body>
 
 <div id="card">
-  <div id="title">DeepSeek API Key <small>只存本机，写不进 config.json</small></div>
+  <div id="title">API Keys <small>只存本机，写不进 config.json</small></div>
+
+  <!-- DeepSeek：对话、看图、记忆压缩都用它 -->
   <div id="state">读一下当前状态…</div>
   <div id="row">
     <input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="sk-…">
@@ -116,8 +121,23 @@
   <div id="foot">
     <div id="hint">从 platform.deepseek.com 拿 key，存完下一句话就生效</div>
     <button id="clear" class="act" type="button">清除</button>
-    <button id="cancel" class="act" type="button">取消</button>
+    <button id="cancel" class="act" type="button">关闭</button>
     <button id="save" class="act" type="button">保存</button>
+  </div>
+
+  <div class="sep"></div>
+
+  <!-- GPT / OpenAI：给需要 OPENAI_API_KEY 的 MCP 能力用 -->
+  <div id="gpt-label">GPT / OpenAI <small>给需要 OpenAI key 的能力用</small></div>
+  <div id="gpt-state">读一下当前状态…</div>
+  <div id="gpt-row">
+    <input id="gpt-key" type="password" autocomplete="off" spellcheck="false" placeholder="sk-…">
+    <button id="gpt-eye" type="button" title="显示 / 隐藏">显示</button>
+  </div>
+  <div id="gpt-foot">
+    <div id="gpt-hint">从 platform.openai.com 拿 key；调用需要 OpenAI 的能力时才会用到</div>
+    <button id="gpt-clear" class="act" type="button">清除</button>
+    <button id="gpt-save" class="act" type="button">保存</button>
   </div>
 </div>
 
@@ -135,10 +155,27 @@
   const cancelBtn = document.getElementById('cancel');
   const clearBtn = document.getElementById('clear');
 
+  const gptInp = document.getElementById('gpt-key');
+  const gptStateEl = document.getElementById('gpt-state');
+  const gptHint = document.getElementById('gpt-hint');
+  const gptEye = document.getElementById('gpt-eye');
+  const gptSaveBtn = document.getElementById('gpt-save');
+  const gptClearBtn = document.getElementById('gpt-clear');
+
   let cur = null;              // 最近一次 state()
+  let focusWant = 'deepseek';  // 右键从「GPT key…」进来时，窗口 focus 也别把光标抢回 DeepSeek
   let hintTimer = 0;
   let armed = false;           // 「清除」的第一次点击：只亮红字，再点一下才真删
   let armTimer = 0;
+  let gptHintTimer = 0;
+  let gptArmed = false;
+  let gptArmTimer = 0;
+
+  function storageLabel(s) {
+    if (s === 'dpapi') return 'DPAPI 加密';
+    if (s === 'plain') return '明文(base64)';
+    return '未加密';
+  }
 
   /* 提示行借用同一个位置：出错、成功、日常三种口气，别为每种再开一行 */
   function say(text, kind) {
@@ -152,9 +189,27 @@
     }, 2200);
   }
 
+  function sayGpt(text, kind) {
+    if (gptHintTimer) { clearTimeout(gptHintTimer); gptHintTimer = 0; }
+    gptHint.textContent = text;
+    gptHint.className = kind || '';
+    if (kind) gptHintTimer = setTimeout(() => {
+      gptHintTimer = 0;
+      gptHint.className = '';
+      gptHint.textContent = gptDefaultHint();
+    }, 2200);
+  }
+
   function defaultHint() {
-    if (cur && cur.keySource === 'env') return '环境变量优先，这个框只对本地 key 生效';
+    if (cur && cur.keySource === 'env') return '环境变量 DEEPSEEK_API_KEY 优先，这个框只对本地 key 生效';
     if (!cur || !cur.hasKey) return '从 platform.deepseek.com 拿 key，存完下一句话就生效';
+    return '留空不改；填新的覆盖旧的';
+  }
+
+  function gptDefaultHint() {
+    const g = (cur && cur.gpt) || {};
+    if (g.keySource === 'env') return '环境变量 OPENAI_API_KEY 优先，这个框只对本地 key 生效';
+    if (!g.hasKey) return '从 platform.openai.com 拿 key；调用需要 OpenAI 的能力时才会用到';
     return '留空不改；填新的覆盖旧的';
   }
 
@@ -169,7 +224,7 @@
       line = '本地 key 解不开了（可能换了 Windows 账户），重新填一个';
       stateEl.className = 'bad';
     } else if (cur.hasKey) {
-      line = '现在：' + cur.masked + ' · ' + (cur.storage === 'dpapi' ? 'DPAPI 加密' : '明文(base64)');
+      line = '现在：' + cur.masked + ' · ' + storageLabel(cur.storage);
     } else {
       line = '现在：还没填 —— 填了才能跟她说话';
     }
@@ -177,6 +232,28 @@
     inp.placeholder = cur.hasKey && cur.keySource !== 'broken' ? '填新的会覆盖旧的' : 'sk-…';
     hint.className = '';
     hint.textContent = defaultHint();
+    renderGpt();
+  }
+
+  function renderGpt() {
+    const g = (cur && cur.gpt) || {};
+    gptStateEl.className = '';
+    let line;
+    if (g.keySource === 'env') {
+      line = '现在：来自环境变量 OPENAI_API_KEY（它的优先级比这里高）';
+      gptStateEl.className = 'env';
+    } else if (g.keySource === 'broken') {
+      line = '本地 key 解不开了（可能换了 Windows 账户），重新填一个';
+      gptStateEl.className = 'bad';
+    } else if (g.hasKey) {
+      line = '现在：' + g.masked + ' · ' + storageLabel(g.storage);
+    } else {
+      line = '现在：还没填';
+    }
+    gptStateEl.textContent = line;
+    gptInp.placeholder = g.hasKey && g.keySource !== 'broken' ? '填新的会覆盖旧的' : 'sk-…';
+    gptHint.className = '';
+    gptHint.textContent = gptDefaultHint();
   }
 
   async function save() {
@@ -194,8 +271,23 @@
     say(r.storage === 'dpapi'
       ? '已保存（DPAPI 加密），现在就能用'
       : '已保存（系统不支持加密，明文 base64 存在本机）', 'ok');
-    /* 让老大看清那句「已保存」再自己收起来，别存完就消失 */
-    setTimeout(() => { S.close(); }, 950);
+  }
+
+  async function saveGpt() {
+    const v = gptInp.value.trim();
+    if (!v) { sayGpt('先填 key，或者点「清除」', 'err'); gptInp.focus(); return; }
+    gptSaveBtn.disabled = true;
+    let r = null;
+    try { r = await S.saveGpt(v); } catch (e) { r = null; }
+    gptSaveBtn.disabled = false;
+    if (!r || !r.ok) { sayGpt('没存上，看看数据目录写不写得进去', 'err'); return; }
+
+    gptInp.value = '';
+    cur = await S.state();
+    renderGpt();
+    sayGpt(r.storage === 'dpapi'
+      ? '已保存（DPAPI 加密）'
+      : '已保存（系统不支持加密，明文 base64 存在本机）', 'ok');
   }
 
   /* 清除走两步：删除是不可逆的，一按就没了这种事不能让它发生 */
@@ -204,7 +296,7 @@
       armed = true;
       clearBtn.textContent = '真清除？';
       clearBtn.classList.add('armed');
-      say('再点一下，本机保存的 key 就删了', 'err');
+      say('再点一下，本机保存的 DeepSeek key 就删了', 'err');
       armTimer = setTimeout(() => {
         armTimer = 0;
         armed = false;
@@ -220,8 +312,33 @@
     S.save('').then(async () => {
       cur = await S.state();
       render();
-      say('本机 key 已清除', 'ok');
+      say('本机 DeepSeek key 已清除', 'ok');
     }).catch(() => say('没清掉', 'err'));
+  }
+
+  function armClearGpt() {
+    if (!gptArmed) {
+      gptArmed = true;
+      gptClearBtn.textContent = '真清除？';
+      gptClearBtn.classList.add('armed');
+      sayGpt('再点一下，本机保存的 GPT key 就删了', 'err');
+      gptArmTimer = setTimeout(() => {
+        gptArmTimer = 0;
+        gptArmed = false;
+        gptClearBtn.textContent = '清除';
+        gptClearBtn.classList.remove('armed');
+      }, 3200);
+      return;
+    }
+    if (gptArmTimer) { clearTimeout(gptArmTimer); gptArmTimer = 0; }
+    gptArmed = false;
+    gptClearBtn.textContent = '清除';
+    gptClearBtn.classList.remove('armed');
+    S.saveGpt('').then(async () => {
+      cur = await S.state();
+      renderGpt();
+      sayGpt('本机 GPT key 已清除', 'ok');
+    }).catch(() => sayGpt('没清掉', 'err'));
   }
 
   eye.addEventListener('click', () => {
@@ -231,16 +348,34 @@
     inp.focus();
   });
 
+  gptEye.addEventListener('click', () => {
+    const hidden = gptInp.type === 'password';
+    gptInp.type = hidden ? 'text' : 'password';
+    gptEye.textContent = hidden ? '隐藏' : '显示';
+    gptInp.focus();
+  });
+
   inp.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); save(); }
+  });
+
+  gptInp.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); saveGpt(); }
   });
 
   saveBtn.addEventListener('click', save);
   clearBtn.addEventListener('click', armClear);
   cancelBtn.addEventListener('click', () => S.close());
+  gptSaveBtn.addEventListener('click', saveGpt);
+  gptClearBtn.addEventListener('click', armClearGpt);
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') { e.preventDefault(); S.close(); }
+  });
+
+  if (S.onFocus) S.onFocus((provider) => {
+    focusWant = provider === 'gpt' ? 'gpt' : 'deepseek';
+    (focusWant === 'gpt' ? gptInp : inp).focus();
   });
 
   /* 窗口每次露头都重播一次弹入，并把光标放回输入框 */
@@ -248,7 +383,7 @@
     card.classList.remove('in');
     void card.offsetWidth;
     card.classList.add('in');
-    inp.focus();
+    (focusWant === 'gpt' ? gptInp : inp).focus();
   }
   window.addEventListener('focus', focusIn);
 

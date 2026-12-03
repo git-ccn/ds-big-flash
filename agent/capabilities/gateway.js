@@ -65,6 +65,10 @@ class Gateway {
     this.startClient = typeof o.startClient === 'function' ? o.startClient : null;
     this.discover = typeof o.discover === 'function' ? o.discover : discoverLib.discover;
     this.onLog = typeof o.onLog === 'function' ? o.onLog : function () {};
+    /* 环境变量取值器：默认只看 process.env；主进程会接上「本机保存的
+     * GPT key 也算 OPENAI_API_KEY」，这样 key 小窗里填的 key 能直接给
+     * 需要 OpenAI 的 MCP 用，而不必再手动 export。 */
+    this.envValue = typeof o.envValue === 'function' ? o.envValue : (name) => process.env[name];
     /** 已挂载：id → { entry, client, tools, keep } */
     this.attached = new Map();
     /** 网上发现但还没安装的候选：id → entry */
@@ -336,7 +340,7 @@ class Gateway {
 
   _missingRequires(entry) {
     const req = Array.isArray(entry && entry.requires) ? entry.requires : [];
-    return req.filter((r) => r && r.env && !process.env[r.env]);
+    return req.filter((r) => r && r.env && !this.envValue(r.env));
   }
 
   async _startAndReport(entry, ctx, pick) {

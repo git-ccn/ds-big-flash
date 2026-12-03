@@ -10,7 +10,7 @@
  * 真机验证在 test/deliver-live.js（花钱，不进 npm test）。
  *
  * 钉死六件事：
- *   A. write_file 说明里说清了落在「她给的」目录、链接.md、append、气泡只说一句
+ *   A. write_file 说明里说清了落在工作文件夹、可建子目录、链接.md、append、气泡只说一句
  *   B. 例外也写清了：一句能说完的答案 / 闲聊 / 解释性回答不落盘
  *   C. system 只留一行【环境】，不再背交付细节
  *   D. 基础契约 + 默认风格的编号仍然连续、条数对得上（手改最容易砸编号）
@@ -69,7 +69,9 @@ const SEG = (() => {
 /* ------------------------------------- A. 交付规则在 write_file 的 description 里 */
 group('A. 交付规则落在哪个工具上');
 {
-  ok('说了落在「她给的」目录', WDESC.indexOf('她给的') >= 0);
+  ok('说了落在工作文件夹（可建子目录，不固定套目录）',
+    WDESC.indexOf('工作文件夹') >= 0 && WDESC.indexOf('子目录') >= 0 && WDESC.indexOf('她给的') < 0,
+    WDESC.slice(0, 240));
   ok('说了链接累积到同一个 链接.md', WDESC.indexOf('链接.md') >= 0);
   ok('说了追加用 append:true', /append:true/.test(WDESC));
   ok('说了气泡里只留一句「放这儿了」', WDESC.indexOf('放这儿了') >= 0);
@@ -126,7 +128,7 @@ group('E. deliverHint：要东西才出，求解释不出');
   for (const t of YES) {
     const h = dsai.deliverHint(t);
     ok('「' + t + '」→ 出', !!h, '没出');
-    if (h) ok('  └ 指向「她给的」', h.indexOf('她给的') >= 0, h.slice(0, 60));
+    if (h) ok('  └ 指向工作文件夹（不固定套目录）', h.indexOf('工作文件夹') >= 0 && h.indexOf('她给的') < 0, h.slice(0, 100));
   }
 
   const NO = [

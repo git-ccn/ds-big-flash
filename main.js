@@ -405,7 +405,7 @@ function scaleBy(factor) {
  *   2. 密钥只走主进程（见 deepseek.js），渲染层永远拿不到。
  * --------------------------------------------------------------- */
 let chatWin = null;
-let keyWin = null;                  // DeepSeek key 小窗（第五个窗口），见 createKeyWin
+let keyWin = null;                  // API Keys 小窗（第五个窗口），见 createKeyWin
 let chatBusy = false;
 let chatAbort = null;             // 本轮对话的 AbortController（点停 / 超时都掐它）
 let history = [];                 // 只存正文，system 每次现拼
@@ -1217,16 +1217,15 @@ function openChat() {
   if (!c.webContents.isLoading()) c.webContents.send('chat:focus');
 }
 
-/* --------------------------------------- DeepSeek key 小窗（第五个窗口）
- * 现在默认就 DeepSeek，那个「设置 · 对话历史」大窗里的一大套（模型下拉、
- * 对话历史、清上下文）日常根本用不上。老大要的是一个**只填 key 的地方**：
- * 右键 → DeepSeek key… → 一张小卡片，存完立刻生效，不碰别的。
+/* ------------------------------------------ API Keys 小窗（第五个窗口）
+ * 日常要的是**只填 key 的地方**：右键 → DeepSeek key… / GPT key… →
+ * 一张卡片，两栏分开存，选哪个模型就用哪把钥匙。
  * 存盘 / 加密仍然全在 deepseek.js（secret.json + DPAPI），这里只管窗。 */
 function createKeyWin() {
   if (keyWin && !keyWin.isDestroyed()) return keyWin;
   const area = screen.getPrimaryDisplay().workArea;
   const w = 460;
-  const h = 200;
+  const h = 350;
   keyWin = new BrowserWindow({
     x: Math.round(area.x + (area.width - w) / 2),
     y: Math.round(area.y + (area.height - h) / 2),
@@ -1243,7 +1242,7 @@ function createKeyWin() {
     hasShadow: false,
     alwaysOnTop: true,
     show: false,
-    title: 'DeepSeek API Key',
+    title: 'API Keys',
     webPreferences: {
       preload: path.join(__dirname, 'key-preload.js'),
       contextIsolation: true,
@@ -1260,11 +1259,18 @@ function createKeyWin() {
   return keyWin;
 }
 
-function openKey() {
+function openKey(provider) {
   const k = createKeyWin();
-  if (k.isVisible()) { k.focus(); return; }
-  k.show();
+  if (!k.isVisible()) k.show();
   k.focus();
+  /* 从「GPT key…」进来时直接把光标放到 GPT 输入框；窗口已经开着也照样切。 */
+  const focus = provider === 'gpt' ? () => {
+    try { k.webContents.send('key:focus', 'gpt'); } catch (e) { /* 页面还没好，下次再说 */ }
+  } : () => {
+    try { k.webContents.send('key:focus', 'deepseek'); } catch (e) { /* 忽略 */ }
+  };
+  if (k.webContents.isLoading()) k.webContents.once('did-finish-load', focus);
+  else setTimeout(focus, 30);
 }
 
 function registerSayHotkey() {
@@ -1317,7 +1323,8 @@ function pushHistory(role, text) {
  * ⚠️ dsai.stream() 一进来就 abort()（deepseek.js:467），会掐掉当前正在飞的请求。
  *    所以这个函数**只能在 chatBusy === false 时调用**，由 scheduleCompact 把关。 */
 function memoryAsk(req) {
-  const k = dsai.getApiKey();
+  const m = dsai.model();
+  const k = dsai.keyForModel(m);
   if (!k.key) return Promise.resolve({ text: '' });   // 没 key：直接让上层走本地兜底
   return new Promise((resolve) => {
     let buf = '';
@@ -1326,7 +1333,7 @@ function memoryAsk(req) {
     try {
       dsai.stream({
         apiKey: k.key,
-        model: dsai.model(),
+        model: m,
         messages: req.messages,
         maxTokens: req.maxTokens,
         onDelta: (d) => { buf += d; },
@@ -1899,9 +1906,16 @@ async function proactivePeek() {
 async function peekOnce() {
   if (cfg.proactiveModel === false) return { ok: false, why: '句子走台词池，用不上画面' };
   if (typeof screenGrab !== 'function') return { ok: false, why: '截图后端没初始化' };
-  const k = dsai.getApiKey();
+  const m = dsai.model();
+  const meta = dsai.modelMeta(m);
+  const k = dsai.keyForModel(m);
   if (!k || !k.key) {
-    return { ok: false, why: k && k.source === 'broken' ? '本地存的 key 解不开（换过机器？）' : '没有 API key' };
+    return {
+      ok: false,
+      why: k && k.source === 'broken'
+        ? '本地存的 ' + meta.providerLabel + ' key 解不开（换过机器？）'
+        : '没有 ' + meta.providerLabel + ' 的 API key',
+    };
   }
 
   let buf = null;
@@ -1921,6 +1935,8 @@ async function peekOnce() {
       image: buf,
       question: proactive.peekQuestion(),
       key: k.key,
+      provider: meta.provider,
+      model: meta.id,
       timeoutMs: 20000,          // 主动搭话等不了 60 秒
     });
     if (!v || !v.ok) return { ok: false, why: '看图失败：' + ((v && v.text) || '原因不明') };
@@ -2034,7 +2050,8 @@ function proactiveMessages(info) {
  * 失败一律 resolve('')，让调用方走台词池兜底：主动说句话失败不该在控制台留一屏
  * 红字，更不该让老大看到「出错了」。 */
 function proactiveAskModel(info) {
-  const k = dsai.getApiKey();
+  const m = dsai.model();
+  const k = dsai.keyForModel(m);
   if (!k.key) return Promise.resolve('');
   if (chatBusy || compacting) return Promise.resolve('');   // 别掐别人的请求
 
@@ -2058,7 +2075,7 @@ function proactiveAskModel(info) {
     const toolRound = Array.isArray(req.tools) && req.tools.length > 0;
     dsai.stream({
       apiKey: k.key,
-      model: dsai.model(),
+      model: m,
       messages: req.messages,
       tools: toolRound ? req.tools : null,
       maxTokens: toolRound ? PROACTIVE_TOOL_MAX_TOKENS : PROACTIVE_MAX_TOKENS,
@@ -2163,7 +2180,7 @@ function setProactiveOn(v) {
   if (cfg.voice !== false) voiceSay(on ? '好，那我没事就来烦你两句。' : '好，那我不吵你了，有事叫我。');
 }
 
-/* 这个开关一按，她的屏幕就会被发到 DeepSeek 那边去认（不是本地识别）。
+/* 这个开关一按，她的屏幕就会被发到当前选的服务商（DeepSeek / OpenAI）去认（不是本地识别）。
    所以不能让它只在菜单里悄悄翻个面 —— 按下这一刻要说出来。 */
 function setProactiveLook(v) {
   const on = !!v;
@@ -2764,7 +2781,10 @@ function tryAnswerQuestion(text) {
  * 「发出去 → 输入条立刻收起 → 答案在头顶气泡里慢慢冒」。如果这里 await 整轮，
  * 带工具的对话要等十秒输入条才收，那是行为退化。所以它被 fire-and-forget 掉。 */
 async function agentTurn(o) {
-  const { ctrl, key, activeNow, toChat, answering } = o;
+  const { ctrl, key, model, activeNow, toChat, answering } = o;
+  /* 这一轮开始时的模型/钥匙固定下来：万一老大中途在菜单里切了模型，
+   * 正在跑的这轮不会出现「用 DeepSeek 的 key 去请求 GPT」这种错配。 */
+  const turnModel = model || dsai.model();
   approveTrust = new Set();   // 新的一轮 = 重新开始问
   const sayNote = (s) => saySend('say:state', { busy: true, note: s });
 
@@ -2846,7 +2866,7 @@ async function agentTurn(o) {
         });
         dsai.stream({
           apiKey: key,
-          model: dsai.model(),
+          model: turnModel,
           messages: req.messages,
           tools: toolRound ? req.tools : null,
           maxTokens: toolRound ? AGENT_TOOL_MAX_TOKENS : undefined,
@@ -3014,7 +3034,8 @@ async function doChatSend(text) {
   if (!t) return { ok: false, reason: 'empty' };
   if (chatBusy) return { ok: false, reason: 'busy' };
 
-  const k = dsai.getApiKey();
+  const turnModel = dsai.model();
+  const k = dsai.keyForModel(turnModel);
   if (!k.key) return { ok: false, reason: 'nokey' };
 
   /* 她可能正自己凑过来想词：老大开口优先，立刻把她那一轮收回（不占 chatBusy 就是为了这一刻） */
@@ -3047,7 +3068,7 @@ async function doChatSend(text) {
   chatAbort = ctrl;
 
   /* 不 await：老大发出这句话就该立刻收起输入条，答案在气泡里慢慢冒 */
-  agentTurn({ ctrl, key: k.key, activeNow, toChat, answering }).catch((e) => {
+  agentTurn({ ctrl, key: k.key, model: turnModel, activeNow, toChat, answering }).catch((e) => {
     /* 这里兜的是"循环自己崩了"（模型报错那条走 out.error，不经过这儿）。
        不兜的话 chatBusy 会永远卡在 true，她就再也不理人了。 */
     console.error('[agent] 循环崩了', e);
@@ -3071,6 +3092,8 @@ function chatSelfTest() {
   });
   return {
     model: s.model,
+    provider: s.provider,
+    models: s.models.length,
     hasKey: s.hasKey,
     keySource: s.keySource,
     ui: fs.existsSync(path.join(LAYER_DIR, 'chat.html')),
@@ -3516,6 +3539,52 @@ function personaMenuItem() {
   return { label: '人格', submenu: items };
 }
 
+function pickModel(id) {
+  const r = dsai.setModel(id);
+  if (!r || !r.ok) return;
+  const meta = dsai.modelMeta(r.model);
+  const k = dsai.keyForModel(r.model);
+  /* 切过去发现这把钥匙还没填：直接把对应那一栏翻出来，别让下一句话才报 nokey。 */
+  if (!k.key) openKey(meta.provider === 'openai' ? 'gpt' : 'deepseek');
+  refreshTray();
+}
+
+function modelMenuItem() {
+  const cur = dsai.model();
+  const meta = dsai.modelMeta(cur);
+  const list = dsai.modelList();
+  const current = list.filter((x) => x.provider === meta.provider);
+  const others = Array.from(new Set(list.map((x) => x.provider)))
+    .filter((p) => p !== meta.provider);
+
+  /* 只把**当前服务商**的两个模型直接摆出来；另一家收在「切到 …」子菜单里。
+   * 用普通菜单项 + ✓ 前缀，不用 radio：radio 在子菜单里可能没点就先画一个勾，
+   * 看起来像「还没选就选好了」。 */
+  const items = current.map((x) => ({
+    label: (cur === x.id ? '✓ ' : '   ') + x.id + ' — ' + x.desc,
+    click: () => pickModel(x.id),
+  }));
+
+  if (others.length) {
+    items.push({ type: 'separator' });
+    for (const p of others) {
+      const models = list.filter((x) => x.provider === p);
+      items.push({
+        label: '切到 ' + models[0].providerLabel,
+        submenu: models.map((x) => ({
+          label: x.id + ' — ' + x.desc,
+          click: () => pickModel(x.id),
+        })),
+      });
+    }
+  }
+
+  return {
+    label: '模型：' + meta.providerLabel + ' · ' + cur,
+    submenu: items,
+  };
+}
+
 function menuTemplate() {
   /* 右键只留「常用开关 + 叫她的入口」。
      表情 / 视图 / 按键表 / 面板 / 素材文件夹 / 关于 都是一次性动作，
@@ -3523,7 +3592,9 @@ function menuTemplate() {
      注意：删的是**入口**，不是能力 —— 她照旧自己挑表情动作，托盘里这些也都在。 */
   return [
     { label: '和她说句话…  Ctrl+Alt+K', click: sayOpen },
-    { label: 'DeepSeek key…', click: openKey },
+    { label: 'DeepSeek key…', click: () => openKey('deepseek') },
+    { label: 'GPT key…', click: () => openKey('gpt') },
+    modelMenuItem(),
     { type: 'separator' },
     { label: '鼠标穿透（锁定）', type: 'checkbox', checked: !!cfg.clickThrough, click: (mi) => setClickThrough(mi.checked) },
     { label: '始终置顶', type: 'checkbox', checked: !!cfg.alwaysOnTop, click: (mi) => setPin(mi.checked) },
@@ -3563,7 +3634,9 @@ function refreshTray() {
     { label: shown ? '隐藏鲸鱼娘' : '显示鲸鱼娘', click: toggleShow },
     { type: 'separator' },
     { label: '和她说句话…  Ctrl+Alt+K', click: sayOpen },
-    { label: 'DeepSeek key…', click: openKey },
+    { label: 'DeepSeek key…', click: () => openKey('deepseek') },
+    { label: 'GPT key…', click: () => openKey('gpt') },
+    modelMenuItem(),
     { label: '设置 · 对话历史…', click: openChat },
     { label: '清空表情', click: () => sendCmd('clear') },
     { label: '复位视图', click: () => sendCmd('reset') },
@@ -3810,28 +3883,45 @@ ipcMain.on('desktop:quit', doQuit);
 /* --------------------------------------------------- 对话 IPC（一期） */
 ipcMain.handle('chat:state', () => dsai.state());
 ipcMain.handle('chat:set-key', (_e, k) => dsai.saveApiKey(k));
+ipcMain.handle('chat:set-gpt-key', (_e, k) => dsai.saveGptKey(k));
 
-/* ---- 「DeepSeek key」小窗 ----
+/* ---- 「API Keys」小窗 ----
  * 往渲染层只回脱敏结果：明文 key 没有理由再跑一圈回到页面上。 */
+function maskKey(raw) {
+  const s = String(raw || '');
+  if (!s) return '';
+  return s.length <= 14 ? '已保存（' + s.length + ' 位）' : s.slice(0, 6) + '…' + s.slice(-4);
+}
+
 function keyStateNow() {
   const k = dsai.getApiKey();
   const st = dsai.state();
+  const ds = st.deepseek || st;
   const raw = String(k.key || '');
-  const masked = raw
-    ? (raw.length <= 14 ? '已保存（' + raw.length + ' 位）' : raw.slice(0, 6) + '…' + raw.slice(-4))
-    : '';
+  const g = dsai.getGptKey();
+  const gst = dsai.gptState();
   return {
     hasKey: !!raw,
     keySource: k.source,          // env / file / none / broken
-    masked: masked,
-    storage: st.storage,          // dpapi / plain / none
+    masked: maskKey(raw),
+    storage: ds.storage,          // dpapi / plain / none（始终是 DeepSeek 那一把）
     dataDir: st.dataDir,
     model: st.model,
+    gpt: {
+      hasKey: !!g.key,
+      keySource: g.source,
+      masked: maskKey(g.key),
+      storage: gst.storage,       // dpapi / plain / none
+    },
   };
 }
 ipcMain.handle('key:state', () => keyStateNow());
 ipcMain.handle('key:save', (_e, v) => {
   const r = dsai.saveApiKey(v);   // 空串 = 删掉本机保存的那份
+  return { ok: !!(r && r.ok), storage: r && r.storage, state: keyStateNow() };
+});
+ipcMain.handle('key:gpt-save', (_e, v) => {
+  const r = dsai.saveGptKey(v);   // 空串 = 删掉本机保存的那份
   return { ok: !!(r && r.ok), storage: r && r.storage, state: keyStateNow() };
 });
 ipcMain.on('key:close', () => { if (keyWin && !keyWin.isDestroyed()) keyWin.hide(); });
@@ -3921,7 +4011,10 @@ ipcMain.handle('say:submit', async (_e, text) => {
   if (ans) return ans;
   const r = await doChatSend(t);
   if (r && r.ok) { sayHide(); return r; }        // 发出去了就收，回答去头顶气泡
-  if (r && r.reason === 'nokey') setTimeout(openKey, 160);    // 没 key：直接把填 key 的卡片翻出来
+  if (r && r.reason === 'nokey') {
+    const prov = dsai.provider() === 'openai' ? 'gpt' : 'deepseek';
+    setTimeout(() => openKey(prov), 160);    // 没 key：直接把当前模型那一栏翻出来
+  }
   return r;
 });
 
@@ -4041,16 +4134,18 @@ if (!hasLock) {
     agentTools.setShotBackend(agentShot.createShot(shotOpts));
 
     agentTools.setVisionBackend(async ({ filePath, question }) => {
-      const k = dsai.getApiKey();
+      const m = dsai.model();
+      const meta = dsai.modelMeta(m);
+      const k = dsai.keyForModel(m);
       if (!k || !k.key) {
         return {
           ok: false,
           text: k && k.source === 'broken'
-            ? '本地存的 key 解不开（换过机器/账户？），重新存一次再看图。'
-            : '还没有 API key，看不了图。',
+            ? '本地存的 ' + meta.providerLabel + ' key 解不开（换过机器/账户？），重新存一次再看图。'
+            : '还没有 ' + meta.providerLabel + ' 的 API key，看不了图。',
         };
       }
-      return agentVision.ask({ filePath, question, key: k.key });
+      return agentVision.ask({ filePath, question, key: k.key, provider: meta.provider, model: meta.id });
     });
 
     /* 「在浏览器里打开这个网页」：走 Electron 的 shell.openExternal（默认浏览器），
@@ -4068,18 +4163,32 @@ if (!hasLock) {
     const capTmp = path.join(app.getPath('userData'), 'capabilities-tmp');
     try { fs.mkdirSync(capTmp, { recursive: true }); } catch (e) { /* 忽略 */ }
     const capCatalog = new capCatalogLib.Catalog({ localPath: capLocal });
+    /* 能力子进程要的 key：环境变量优先；OPENAI_API_KEY 还认 key 小窗里
+     * 单独保存的 GPT key（secret.json，DPAPI）。其它 key 不从这里漏出去。 */
+    const capEnv = (name) => {
+      const n = String(name || '');
+      if (!n) return '';
+      if (process.env[n]) return process.env[n];
+      if (/^OPENAI_(API_)?KEY$/i.test(n)) {
+        const g = dsai.getGptKey();
+        if (g.key) return g.key;
+      }
+      return '';
+    };
     capGateway = new capGatewayLib.Gateway({
       catalog: capCatalog,
       onLog: (m) => console.log(m),
+      envValue: capEnv,
       startClient: async (entry) => {
-        /* 只把候选声明的 key 交给它，值从主进程环境变量取；不把整个 process.env
-         * 递给一个从网上找来的 server。缺 key 时明确报错，不进半死状态。 */
+        /* 只把候选声明的 key 交给它，值从环境变量 / 本机 GPT key 取；不把整个
+         * process.env 递给一个从网上找来的 server。缺 key 时明确报错，不进半死状态。 */
         const env = Object.assign({}, entry.env);
         const missing = [];
         for (const r of (Array.isArray(entry.requires) ? entry.requires : [])) {
           if (!r || !r.env) continue;
-          if (process.env[r.env]) env[r.env] = process.env[r.env];
-          else missing.push(r.env);
+          const v = capEnv(r.env);
+          if (v) env[r.env] = v;
+          else if (!env[r.env]) missing.push(r.env);
         }
         if (missing.length) {
           throw new Error('缺少环境变量：' + missing.join('、') + '（配置后重启应用）');
@@ -4597,6 +4706,16 @@ async function runSmoke() {
         const radios = ap ? ap.submenu.filter((x) => x.type === 'radio') : [];
         const pe = tmpl.find((i) => i.label === '人格');
         const peRadios = pe ? pe.submenu.filter((x) => x.type === 'radio') : [];
+        const mm = tmpl.find((i) => /^模型：/.test(i.label || ''));
+        const modelCurrent = mm ? mm.submenu.filter((x) => !x.submenu && x.type !== 'separator').map((x) => ({
+          label: x.label, checked: /^✓/.test(x.label || ''),
+        })) : [];
+        const modelGroups = mm ? mm.submenu.filter((g) => g.submenu).map((g) => ({
+          label: g.label,
+          models: g.submenu.map((x) => ({ label: x.label, checked: /^✓/.test(x.label || '') })),
+        })) : [];
+        const modelChecked = modelCurrent.filter((x) => x.checked).length +
+          modelGroups.reduce((n, g) => n + g.models.filter((x) => x.checked).length, 0);
         console.log('MENUCHECK ' + JSON.stringify({
           items: tmpl.length,
           approve: ap ? ap.label : null,
@@ -4607,6 +4726,10 @@ async function runSmoke() {
             .filter((l) => tmpl.find((i) => i.label === l)),
           labels: tmpl.filter((i) => i.type !== 'separator').map((i) => i.label),
           keyItem: !!(tmpl.find((i) => /DeepSeek key/.test(i.label || ''))),
+          model: mm ? mm.label : null,
+          modelCurrent: modelCurrent,
+          modelGroups: modelGroups,
+          modelChecked: modelChecked,
           clearLabel: (tmpl.find((i) => /清空表情/.test(i.label || '')) || {}).label,
           resetView: !!tmpl.find((i) => i.label === '复位视图'),
           radios: radios.map((x) => x.label),
@@ -4715,6 +4838,7 @@ async function runSmoke() {
           + ' title: (document.getElementById("title") || {}).textContent,'
           + ' line: (document.getElementById("state") || {}).textContent,'
           + ' hasKey: st.hasKey, src: st.keySource, masked: st.masked, storage: st.storage,'
+          + ' gpt: st.gpt, gptLine: (document.getElementById("gpt-state") || {}).textContent,'
           + ' btns: Array.from(document.querySelectorAll("button")).map((b) => b.textContent.trim()),'
           + ' inputType: (document.getElementById("key") || {}).type,'
           + ' cardH: (document.getElementById("card") || {}).scrollHeight, winH: window.innerHeight'
