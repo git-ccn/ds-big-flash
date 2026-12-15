@@ -255,9 +255,22 @@ const SKIP_DIRS = new Set([
   'node_modules', '.git', '.svn', '.hg', '.idea', '.vscode',
   '__pycache__', '.venv', 'venv', '.cache', '.next', '.nuxt', '.turbo',
 ]);
-const SCAN_MAX_FILES = 4000;        // 一次最多看多少个文件
-const SCAN_MAX_MS = 5000;           // 一次最多扫多久（别把主进程卡住）
-const SEARCH_MAX_BYTES = 1024 * 1024;   // 搜内容时单文件上限
+const SCAN_MAX_FILES = 100000;      // 一次最多看多少个文件（够把中型仓库的源码树走一遍）
+const SCAN_MAX_MS = 30000;          // 一次最多扫多久（兜底，防超大目录把主进程拖死）
+/* 搜内容**不按文件大小跳过**：小文件整读、大文件走 scanFileLines 流式逐行读，
+ * 所以 1MB 以上的日志 / 打包产物 / 大 JSON 一样能搜到。 */
+const MAX_INMEM_SCAN = 1024 * 1024;   // 1MB 以内整读（快），超过走流式（不占内存）
+/* 明确不可能含文本的扩展名：直接不打开。这不是「缩小搜索范围」，是省掉无谓的解码
+ * —— 图片 / 音视频 / 压缩包 / 字体 / 可执行文件里本来就没有可读文本。跳过了几个会如实报出来。 */
+const BINARY_EXT = new Set([
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico', '.avif', '.tif', '.tiff',
+  '.mp3', '.mp4', '.wav', '.ogg', '.flac', '.m4a', '.aac', '.webm', '.mov', '.avi', '.mkv',
+  '.zip', '.gz', '.7z', '.rar', '.xz', '.bz2', '.tar', '.tgz',
+  '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx',
+  '.woff', '.woff2', '.ttf', '.otf', '.eot',
+  '.exe', '.dll', '.so', '.dylib', '.node', '.wasm', '.class', '.jar', '.pyc',
+  '.db', '.sqlite', '.sqlite3', '.moc3', '.mtn', '.psd', '.sketch', '.lnk',
+]);
 const READ_MAX_BYTES = 4 * 1024 * 1024; // read_file 带 offset/limit 时单文件上限
 
 function escapeRe(s) {
@@ -315,7 +328,7 @@ function deniedName(name) {
 async function walkFiles(root, opts) {
   const o = opts || {};
   const all = !!o.all;
-  const maxFiles = Math.min(Math.max(Number(o.maxFiles) || SCAN_MAX_FILES, 1), 20000);
+  const maxFiles = Math.min(Math.max(Number(o.maxFiles) || SCAN_MAX_FILES, 1), 200000);
   const deadline = Date.now() + (Number(o.timeoutMs) || SCAN_MAX_MS);
   const files = [];
   let truncated = false;
@@ -352,6 +365,89 @@ async function walkFiles(root, opts) {
 function clipLine(s, max) {
   const t = String(s == null ? '' : s).replace(/\s+$/, '');
   return t.length > max ? t.slice(0, max) + '…' : t;
+}
+
+/**
+ * 扫描一段「行序列」的核心循环 —— 整读和流式共用同一套命中/上下文逻辑，
+ * 免得两条路径的行为对不上。
+ *
+ * @param {Iterable<string>|AsyncIterable<string>} src 行来源
+ * @param {RegExp} re       要匹配的正则
+ * @param {number} ctx      每处命中前后各带几行（0 = 只留命中行本身）
+ * @param {number} budget   这次最多收几处命中
+ * @param {number} deadline Date.now() 口径的截止时间，到点就停
+ * @returns {Promise<{hits:Array, binary:boolean, error:boolean}>}
+ */
+async function scanLines(src, re, ctx, budget, deadline) {
+  const out = { hits: [], binary: false, error: false };
+  if (!(budget > 0)) return out;
+  const pre = [];        // 最近 ctx 行（给命中行当上文）
+  let pending = [];      // 已经命中、但后文还没补够 ctx 行的
+  let n = 0;
+  try {
+    for await (const line of src) {
+      n += 1;
+      /* 前 50 行里出现 NUL 就当二进制（和 read_file 同一个判据） */
+      if (n <= 50 && line.indexOf('\u0000') >= 0) { out.binary = true; break; }
+      if ((n & 1023) === 0 && Date.now() > deadline) break;   // 每 1024 行看一次表，别每行都读时钟
+      /* 当前行先补给它前面那些命中的「后文」 */
+      if (ctx > 0 && pending.length) {
+        for (const h of pending) if (h.post.length < ctx) h.post.push({ n, text: line });
+        pending = pending.filter((h) => h.post.length < ctx);
+      }
+      if (out.hits.length >= budget && pending.length === 0) break;
+      if (re.test(line)) {
+        const h = { line: n, text: line, pre: pre.slice(), post: [] };
+        out.hits.push(h);
+        if (ctx > 0) pending.push(h);
+      }
+      if (ctx > 0) { pre.push({ n, text: line }); if (pre.length > ctx) pre.shift(); }
+    }
+  } catch (e) {
+    out.error = out.hits.length === 0;   // 读到一半出错：已经搜到的留着，别整份丢
+  }
+  return out;
+}
+
+/**
+ * 超大文件走流式逐行读，不把整个文件读进内存 —— 所以「按内容搜」不用设文件大小上限。
+ */
+async function scanFileLines(abs, re, ctx, budget, deadline) {
+  const out = { hits: [], binary: false, error: false };
+  if (!(budget > 0)) return out;
+  const readline = require('readline');
+  let stream;
+  try { stream = fs.createReadStream(abs); } catch (e) { out.error = true; return out; }
+  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity, terminal: false });
+  try {
+    const r = await scanLines(rl, re, ctx, budget, deadline);
+    out.hits = r.hits;
+    out.binary = !!r.binary;
+    out.error = r.error;
+  } finally {
+    try { rl.close(); } catch (e) { /* 忽略 */ }
+    try { stream.destroy(); } catch (e) { /* 忽略 */ }
+  }
+  return out;
+}
+
+/**
+ * 搜一个文件：1MB 以内整读（快），超过就流式（内存稳）。
+ * 两条路都不设「文件太大就不搜」的闸门。
+ */
+async function scanAnyFile(abs, re, ctx, budget, deadline) {
+  const out = { hits: [], binary: false, error: false };
+  if (!(budget > 0)) return out;
+  let s;
+  try { s = await fsp.stat(abs); } catch (e) { out.error = true; return out; }
+  if (s.size > MAX_INMEM_SCAN) return scanFileLines(abs, re, ctx, budget, deadline);
+  let text;
+  try { text = await fsp.readFile(abs, 'utf8'); } catch (e) { out.error = true; return out; }
+  if (text.indexOf('\u0000') >= 0) { out.binary = true; return out; }
+  const r = await scanLines(text.split(/\r?\n/), re, ctx, budget, deadline);
+  out.hits = r.hits;
+  out.error = r.error;
+  return out;
 }
 
 /**
@@ -820,7 +916,7 @@ const TOOLS = [
       '**不要拿 read_file 把整个项目一个个打开看**。' +
       '比如「那个报错是哪儿抛的」用 `throw new Error.*超时`，「谁调了 foo」用 `foo\\s*\\(`。' +
       '默认不分大小写、不限文件类型；可以用 glob 只看某类文件（例如 `*.js`）。' +
-      '只搜文本文件，二进制和 1MB 以上的大文件会跳过；默认跳过 node_modules / .git / 隐藏文件（all:true 才看）。' +
+      '只搜文本文件（二进制跳过），**不按大小跳过** —— 几百 MB 的日志、打包产物也能扫；默认跳过 node_modules / .git / 隐藏文件（all:true 才看）。' +
       '找到之后要看上下文，用 read_file 带 offset 打开那一行附近。',
     parameters: {
       type: 'object',
@@ -830,13 +926,13 @@ const TOOLS = [
         glob: { type: 'string', description: '只搜匹配这个通配符的文件，例如 *.js、src/**/*.ts；不传 = 所有文本文件' },
         case_sensitive: { type: 'boolean', description: '为 true 时区分大小写，默认不区分' },
         context: { type: 'integer', description: '每处匹配前后多带几行，0~5，默认 0' },
-        max_results: { type: 'integer', description: '最多返回几处匹配，默认 100，最大 500' },
+        max_results: { type: 'integer', description: '最多返回几处匹配，默认 300，最大 5000' },
         all: { type: 'boolean', description: '为 true 时连隐藏文件和 node_modules 这类目录也搜，默认跳过' },
       },
       required: ['pattern'],
     },
     risk: 'low',
-    timeout_ms: 20000,
+    timeout_ms: 45000,
     handler: async (args) => {
       const src = String((args && args.pattern) || '');
       if (!src) return { ok: false, text: '得给一个搜索内容（正则）。' };
@@ -855,74 +951,83 @@ const TOOLS = [
       if (!st.isDirectory()) return { ok: false, text: '那是个文件，不是目录。' };
 
       const fileRe = args && args.glob ? globToRegExp(args.glob) : null;
-      const maxResults = Math.min(Math.max(Number(args && args.max_results) || 100, 1), 500);
+      const maxResults = Math.min(Math.max(Number(args && args.max_results) || 300, 1), 5000);
       const ctx = Math.min(Math.max(Number(args && args.context) || 0, 0), 5);
+      const deadline = Date.now() + SCAN_MAX_MS;   // walk 和逐文件搜索共用这一份预算
+
       const w = await walkFiles(root, { all: !!(args && args.all) });
 
       const hits = [];
-      let skippedBig = 0;
-      let skippedBin = 0;
-      let timedOut = false;
-      const deadline = Date.now() + SCAN_MAX_MS;
+      let scannedFiles = 0;       // 真读过的文件数
+      let skippedBin = 0;         // 二进制，跳过
+      let unreadable = 0;         // 权限 / 被占用，读不了
+      let timedOut = false;       // 时间预算用完
+      let stoppedByCap = false;   // 命中数到顶
 
       for (const f of w.files) {
-        if (hits.length >= maxResults) break;
         if (Date.now() > deadline) { timedOut = true; break; }
         if (fileRe && !fileRe.test(f.rel)) continue;
-        let s;
-        try { s = await fsp.stat(f.abs); } catch (e) { continue; }
-        if (!s.isFile()) continue;
-        if (s.size > SEARCH_MAX_BYTES) { skippedBig++; continue; }
-        let text;
-        try { text = await fsp.readFile(f.abs, 'utf8'); } catch (e) { continue; }
-        if (text.indexOf('\u0000') >= 0) { skippedBin++; continue; }
-        const lines = text.split(/\r?\n/);
-        for (let i = 0; i < lines.length; i += 1) {
-          if (!re.test(lines[i])) continue;
-          if (hits.length >= maxResults) break;
-          hits.push({ rel: f.rel, line: i + 1, text: lines[i], lines, at: i });
-        }
+        if (BINARY_EXT.has(String(path.extname(f.rel) || '').toLowerCase())) { skippedBin += 1; continue; }
+        scannedFiles += 1;
+        const got = await scanAnyFile(f.abs, re, ctx, maxResults - hits.length, deadline);
+        if (got.binary) { skippedBin += 1; continue; }
+        if (got.error) { unreadable += 1; continue; }
+        for (const h of got.hits) hits.push({ rel: f.rel, line: h.line, text: h.text, pre: h.pre, post: h.post });
+        if (hits.length >= maxResults) { stoppedByCap = true; break; }
       }
 
-      if (!hits.length) {
-        const extra = (skippedBig ? '（跳过了 ' + skippedBig + ' 个超过 1MB 的大文件）' : '')
-          + (skippedBin ? '（跳过了 ' + skippedBin + ' 个二进制文件）' : '');
-        return { ok: true, text: '在 ' + root + ' 下没搜到「' + src + '」。' + extra + '换个更短的词、去掉转义，或者把 glob 放宽试试。' };
-      }
-
-      /* 按文件分组，读起来像 Claude Code 的搜索结果，而不是一串散行 */
+      /* ------------------------------------------------------------ 输出
+       * 统计数字和「这次没搜全」的告警一律写在**开头**：工具结果在 loop 里会被
+       * clip() 裁到 8000 字，挂在末尾的提示会被裁掉，模型就会以为「搜到的就是全部」。
+       * ---------------------------------------------------------------- */
       const byFile = new Map();
       for (const h of hits) {
         if (!byFile.has(h.rel)) byFile.set(h.rel, []);
         byFile.get(h.rel).push(h);
       }
+
+      const warn = [];
+      if (stoppedByCap) warn.push('命中上限（max_results=' + maxResults + '）到了，后面还有匹配没列出来');
+      if (timedOut) warn.push('扫到 ' + Math.round(SCAN_MAX_MS / 1000) + ' 秒就停了，剩下的文件没扫');
+      if (w.truncated) warn.push('目录里文件太多，走完 ' + scannedFiles + ' 个就停了');
+      const skip = [];
+      if (skippedBin) skip.push(skippedBin + ' 个二进制文件');
+      if (unreadable) skip.push(unreadable + ' 个读不了的');
+      const tail = (warn.length
+        ? '\n⚠ 结果不全：' + warn.join('；') + '。想更全就把 pattern 写窄、或用 glob 限定文件类型再搜一次。'
+        : '')
+        + (skip.length ? '\n（跳过：' + skip.join('、') + '）' : '');
+
+      if (!hits.length) {
+        return {
+          ok: true,
+          text: '在 ' + root + ' 下没搜到「' + src + '」。扫了 ' + scannedFiles + ' 个文件' + tail
+            + '\n换个更短的词、去掉转义，或者把 glob 放宽试试。',
+        };
+      }
+
+      /* 按文件分组，读起来像 Claude Code 的搜索结果，而不是一串散行 */
       const blocks = [];
       for (const rel of Array.from(byFile.keys()).sort((a, b) => a.localeCompare(b))) {
-        const arr = byFile.get(rel);
         const rows = [];
         let lastShown = -1;
-        for (const h of arr) {
-          if (ctx > 0) {
-            const from = Math.max(0, h.at - ctx);
-            const to = Math.min(h.lines.length - 1, h.at + ctx);
-            for (let k = from; k <= to; k += 1) {
-              if (k <= lastShown) continue;          // 相邻两处匹配的上下文别重复印
-              lastShown = k;
-              rows.push((k + 1) + (k === h.at ? ': ' : '- ') + clipLine(h.lines[k], 300));
-            }
-          } else {
-            rows.push((h.line) + ': ' + clipLine(h.text, 300));
+        for (const h of byFile.get(rel)) {
+          const around = ctx > 0
+            ? h.pre.concat([{ n: h.line, text: h.text, sel: true }], h.post)
+            : [{ n: h.line, text: h.text, sel: true }];
+          for (const r of around) {
+            if (r.n <= lastShown) continue;        // 相邻两处匹配的上下文别重复印
+            lastShown = r.n;
+            rows.push(r.n + (r.sel ? ': ' : '- ') + clipLine(r.text, 300));
           }
         }
         blocks.push(rel + '\n' + rows.join('\n'));
       }
 
-      const more = (hits.length >= maxResults || timedOut || w.truncated);
       return {
         ok: true,
-        text: '在 ' + root + ' 下搜「' + src + '」：' + byFile.size + ' 个文件里 ' + hits.length + ' 处\n\n' + blocks.join('\n\n') +
-          (more ? '\n\n（结果只给了前 ' + hits.length + ' 处' + (timedOut || w.truncated ? '，目录太大没扫完' : '') + '。把词写窄一点、或用 glob 限定文件类型，能看得更准。）' : '') +
-          (skippedBig ? '\n（另有 ' + skippedBig + ' 个超过 1MB 的大文件没搜）' : ''),
+        text: '在 ' + root + ' 下搜「' + src + '」：扫了 ' + scannedFiles + ' 个文件，'
+          + byFile.size + ' 个文件里 ' + hits.length + ' 处' + tail + '\n\n' + blocks.join('\n\n'),
       };
     },
   },
